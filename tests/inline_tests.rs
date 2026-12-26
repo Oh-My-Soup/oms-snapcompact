@@ -1,0 +1,711 @@
+//! Behavior-named integration tests for `oms_snapcompact::inline` (`CS-37`, `CS-48`, `CS-49`,
+//! `CS-55`, `CS-84`).
+
+use oms_contracts::{
+    BlobRef, CanonicalMessage, ContentBlock, ContentDigest, LogicalCallId, MessageRole,
+    ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
+};
+use oms_platform_fs_safe::WorkspaceBoundary;
+use oms_sdk::FixedClock;
+use oms_snapcompact::{
+    SnapRedactor, SnapRedactorConfig, SnapcompactError,
+    inline::{
+        InlineImageTransform, InlineImagingConfig, SavingsEntry, SavingsJournal,
+        SavingsJournalConfig, SavingsRecordContext, SystemPromptImagingMode,
+        decode_indented_read_brackets, encode_indented_read_brackets,
+    },
+    raster::{BitmapFont, SnapRasterConfig, decode_png_rgb, render_snapcompact_png},
+};
+use serde_json::json;
+
+fn make_user_message(entry_id: u64, text: &str) -> CanonicalMessage {
+    CanonicalMessage {
+        entry_id,
+        parent_entry_id: entry_id.checked_sub(1).filter(|&val| val > 0),
+        turn_id: TurnId::new(entry_id),
+        role: MessageRole::User,
+        content: vec![ContentBlock::Text {
+            text: text.to_owned(),
+        }],
+        created_at_unix_ms: entry_id * 1_000,
+        injection_receipts: Vec::new(),
+    }
+}
+
+fn make_tool_result_message(
+    entry_id: u64,
+    call_id: u64,
+    tool_name: &str,
+    output: ToolOutput,
+) -> CanonicalMessage {
+    CanonicalMessage {
+        entry_id,
+        parent_entry_id: entry_id.checked_sub(1).filter(|&val| val > 0),
+        turn_id: TurnId::new(entry_id),
+        role: MessageRole::Tool,
+        content: vec![ContentBlock::ToolResult(ToolResultBlock {
+            logical_call_id: LogicalCallId::new(call_id),
+            provider_call_id: None,
+            provider_item_id: None,
+            tool_name: tool_name.to_owned(),
+            outcome: ToolOutcome::Completed { output },
+        })],
+        created_at_unix_ms: entry_id * 1_000,
+        injection_receipts: Vec::new(),
+    }
+}
+
+#[test]
+fn encode_indented_read_brackets_preserves_indentation_headers_and_roundtrips_losslessly() {
+    let numbered_read = "[resolved suffix]\n\
+[src/lib.rs#1A2B]\n\
+1:fn main() {\n\
+2:    let x = 1;\n\
+3:\t\t  let y = 2;\n\
+4:[·4]literal_bracket\n\
+5:200|[·4]prefixed_literal\n\
+6:}";
+    let encoded = encode_indented_read_brackets(numbered_read, None);
+    assert_eq!(
+        encoded.lifted_header.as_deref(),
+        Some("[resolved suffix]\n[src/lib.rs#1A2B]")
+    );
+    assert!(encoded.numbered_rows);
+    assert!(encoded.indented);
+    assert!(encoded.note.contains("[src/lib.rs#1A2B]"));
+    assert!(encoded.note.contains("[Indentation:"));
+    assert!(encoded.body.contains("2:[·4]let x = 1;"));
+    assert!(encoded.body.contains("3:[»2·2]let y = 2;"));
+    assert!(encoded.body.contains("4:[0][·4]literal_bracket"));
+    assert!(encoded.body.contains("5:[0]200|[·4]prefixed_literal"));
+
+    let expected_rest = numbered_read
+        .strip_prefix("[resolved suffix]\n[src/lib.rs#1A2B]\n")
+        .unwrap();
+    assert_eq!(
+        decode_indented_read_brackets(&encoded.body, encoded.numbered_rows),
+        expected_rest
+    );
+
+    // Raw/unnumbered reads must NOT lift `[path#TAG]` or misread `200:` as a line prefix.
+    let raw_read = "[not-a-header#ABCD]\n200:  OK\n  indented raw";
+    let raw_encoded = encode_indented_read_brackets(raw_read, Some(false));
+    assert!(raw_encoded.lifted_header.is_none());
+    assert!(!raw_encoded.numbered_rows);
+    assert!(
+        raw_encoded
+            .body
+            .starts_with("[not-a-header#ABCD]\n200:  OK\n[·2]indented raw")
+    );
+    assert_eq!(
+        decode_indented_read_brackets(&raw_encoded.body, false),
+        raw_read
+    );
+
+    // Auto-detection across elision `...` still recognizes numbered reads.
+    let elided_read = "10:alpha\n...\n25:    beta";
+    let elided_encoded = encode_indented_read_brackets(elided_read, None);
+    assert!(elided_encoded.numbered_rows);
+    assert_eq!(elided_encoded.body, "10:alpha\n...\n25:[·4]beta");
+}
+
+#[test]
+fn inline_transform_swaps_eligible_tool_results_immutably_and_redacts_secrets_before_rasterize() {
+    let secret = "INLINE_TOOL_SECRET_7744";
+    let big_body = format!(
+        "{} {}",
+        "searchable log output line with deterministic tokens ".repeat(260),
+        secret
+    );
+    let read_body = format!(
+        "[src/worker.rs#CAFE]\n{}",
+        (1..=260)
+            .map(|line| format!("{line}:    fn item_{line}() {{ /* payload text */ }}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let error_output = ToolOutput::error("fatal failure ".repeat(500));
+
+    let original_messages = vec![
+        make_user_message(1, "inspect logs and worker"),
+        make_tool_result_message(2, 101, "grep", ToolOutput::text(big_body.clone())),
+        make_tool_result_message(
+            3,
+            102,
+            "read",
+            ToolOutput {
+                content_blocks: vec![ContentBlock::Text {
+                    text: read_body.clone(),
+                }],
+                details_json: json!({ "rowPrefixes": true }),
+                is_error: false,
+                artifacts: Vec::new(),
+            },
+        ),
+        make_tool_result_message(4, 103, "bash", error_output),
+    ];
+    let snapshot_before = original_messages.clone();
+
+    let mut cfg = InlineImagingConfig {
+        vision_capable: true,
+        render_tool_results: true,
+        image_read_results: false,
+        min_tool_result_tokens: 1_000,
+        frame_token_estimate: 500,
+        raster: SnapRasterConfig {
+            frame_size: 768,
+            cell_width: 8,
+            cell_height: 16,
+            ..SnapRasterConfig::default()
+        },
+        ..InlineImagingConfig::default()
+    };
+    let font = BitmapFont::builtin();
+    let redactor = SnapRedactor::with_literals(&[secret]).unwrap();
+
+    // Vision disabled must be a complete no-op.
+    let disabled_transform = InlineImageTransform::new(
+        InlineImagingConfig {
+            vision_capable: false,
+            ..cfg.clone()
+        },
+        font.clone(),
+        redactor.clone(),
+    )
+    .unwrap();
+    let noop = disabled_transform
+        .transform(&[], &original_messages)
+        .unwrap();
+    assert!(!noop.changed);
+    assert_eq!(noop.rendered_frames.len(), 0);
+
+    // With `image_read_results = false`, `grep` swaps while `read` and error `bash` stay text.
+    let transform = InlineImageTransform::new(cfg.clone(), font.clone(), redactor.clone()).unwrap();
+    let output = transform.transform(&[], &original_messages).unwrap();
+    assert_eq!(original_messages, snapshot_before);
+    assert!(output.changed);
+    assert_eq!(output.swapped_tool_results.len(), 1);
+    assert_eq!(output.swapped_tool_results[0].entry_id, 2);
+    assert!(output.total_saved_tokens > 0);
+    assert_ne!(output.rendered_frames.len(), 0);
+    assert!(
+        output
+            .rendered_frames
+            .iter()
+            .any(|frame| frame.redaction_applied)
+    );
+
+    // Verify rendered PNG pixels match pre-redacted baseline (zero secret pixels leaked).
+    let expected_clean = big_body.replace(secret, "[REDACTED]");
+    let passthrough = SnapRedactor::new(&SnapRedactorConfig {
+        literal_rules: Vec::new(),
+        enable_builtin_detectors: false,
+        ..SnapRedactorConfig::default()
+    })
+    .unwrap();
+    let expected_frame =
+        render_snapcompact_png(&expected_clean, &cfg.raster, &font, &passthrough).unwrap();
+    assert_eq!(
+        decode_png_rgb(&output.rendered_frames[0].png_bytes).unwrap(),
+        decode_png_rgb(&expected_frame.png_bytes).unwrap()
+    );
+
+    // Every emitted ImageRef in the swapped tool result verifies against its rendered PNG bytes.
+    if let ContentBlock::ToolResult(result_block) = &output.messages[1].content[0] {
+        if let ToolOutcome::Completed { output: tool_out } = &result_block.outcome {
+            let image_refs: Vec<&BlobRef> = tool_out
+                .content_blocks
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::ImageRef { blob_ref, .. } => Some(blob_ref),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(image_refs.len(), output.rendered_frames.len());
+            for (blob_ref, frame) in image_refs.iter().zip(&output.rendered_frames) {
+                assert!(blob_ref.verify_sha256_bytes(&frame.png_bytes).is_ok());
+            }
+        } else {
+            panic!("expected Completed outcome");
+        }
+    } else {
+        panic!("expected ToolResult block");
+    }
+
+    // Enabling `image_read_results = true` swaps `read` too while lifting `[src/worker.rs#CAFE]`.
+    cfg.image_read_results = true;
+    let read_transform = InlineImageTransform::new(cfg, font, redactor).unwrap();
+    let read_out = read_transform.transform(&[], &original_messages).unwrap();
+    assert_eq!(read_out.swapped_tool_results.len(), 2);
+    if let ContentBlock::ToolResult(result_block) = &read_out.messages[2].content[0] {
+        if let ToolOutcome::Completed { output: tool_out } = &result_block.outcome {
+            let note_text = match &tool_out.content_blocks[0] {
+                ContentBlock::Text { text } => text.as_str(),
+                _ => "",
+            };
+            assert!(note_text.contains("[src/worker.rs#CAFE]"));
+            assert!(note_text.contains("[Indentation:"));
+        }
+    }
+}
+
+#[test]
+fn inline_transform_images_agents_md_prompt_and_retracts_swaps_when_later_images_exceed_cap() {
+    let repo_rules_block = format!(
+        "Base system rules.\n<repo-rules>\n{}\n</repo-rules>\nFooter.",
+        "Always check invariants before mutating state in handlers. ".repeat(70)
+    );
+    let large_tool_text = "deterministic grep output row ".repeat(145);
+    let later_user_with_screenshots = CanonicalMessage {
+        entry_id: 3,
+        parent_entry_id: Some(2),
+        turn_id: TurnId::new(3),
+        role: MessageRole::User,
+        content: vec![
+            ContentBlock::ImageRef {
+                blob_ref: BlobRef::from_sha256_digest(&ContentDigest::sha256_of(b"shot-1")),
+                media_type: "image/png".to_owned(),
+            },
+            ContentBlock::ImageRef {
+                blob_ref: BlobRef::from_sha256_digest(&ContentDigest::sha256_of(b"shot-2")),
+                media_type: "image/png".to_owned(),
+            },
+        ],
+        created_at_unix_ms: 3_000,
+        injection_receipts: Vec::new(),
+    };
+
+    let messages = vec![
+        make_user_message(1, "begin"),
+        make_tool_result_message(2, 201, "grep", ToolOutput::text(large_tool_text)),
+        later_user_with_screenshots,
+    ];
+
+    let cfg = InlineImagingConfig {
+        vision_capable: true,
+        render_system_prompt: SystemPromptImagingMode::AgentsMd,
+        render_tool_results: true,
+        image_limit: 3,
+        min_tool_result_tokens: 1_000,
+        frame_token_estimate: 500,
+        raster: SnapRasterConfig {
+            frame_size: 768,
+            cell_width: 8,
+            cell_height: 16,
+            ..SnapRasterConfig::default()
+        },
+        ..InlineImagingConfig::default()
+    };
+    let transform = InlineImageTransform::new(
+        cfg,
+        BitmapFont::builtin(),
+        SnapRedactor::default_strict().unwrap(),
+    )
+    .unwrap();
+    let out = transform.transform(&[repo_rules_block], &messages).unwrap();
+
+    assert!(out.system_prompt_swapped);
+    assert!(out.system_prompt[0].contains("Base system rules."));
+    assert!(out.system_prompt[0].contains("Footer."));
+    assert!(!out.system_prompt[0].contains("<repo-rules>"));
+    // 2 later screenshots + 1 system-prompt frame = 3 (exact image_limit), forcing tool swap retraction.
+    assert_eq!(out.swapped_tool_results.len(), 0);
+    assert_eq!(out.retractions.len(), 1);
+    assert_eq!(out.retractions[0].entry_id, 2);
+}
+
+#[test]
+fn savings_journal_persists_privately_deduplicates_and_enforces_bounds_and_confinement() {
+    let temp = tempfile::tempdir().unwrap();
+    let boundary = WorkspaceBoundary::new(temp.path()).unwrap();
+
+    // Traversal outside workspace boundary must fail closed.
+    assert!(matches!(
+        SavingsJournal::open_confined(
+            &boundary,
+            "../escape.jsonl",
+            SavingsJournalConfig::default()
+        ),
+        Err(SnapcompactError::PathConfinement(_))
+    ));
+
+    let clock = FixedClock::new(1_700_000_000_000);
+    let cfg = SavingsJournalConfig {
+        max_entries: 3,
+        max_bytes: 2_048,
+    };
+    let mut journal =
+        SavingsJournal::open_confined(&boundary, "state/snapcompact-savings.jsonl", cfg.clone())
+            .unwrap();
+
+    // Record via transform_and_record + direct record_with_clock.
+    let messages = vec![
+        make_user_message(1, "run grep"),
+        make_tool_result_message(
+            2,
+            501,
+            "grep",
+            ToolOutput::text("repeated grep output payload ".repeat(260)),
+        ),
+    ];
+    let transform_cfg = InlineImagingConfig {
+        min_tool_result_tokens: 1_000,
+        frame_token_estimate: 500,
+        raster: SnapRasterConfig {
+            frame_size: 768,
+            cell_width: 8,
+            cell_height: 16,
+            ..SnapRasterConfig::default()
+        },
+        ..InlineImagingConfig::default()
+    };
+    let transform = InlineImageTransform::new(
+        transform_cfg,
+        BitmapFont::builtin(),
+        SnapRedactor::default_strict().unwrap(),
+    )
+    .unwrap();
+    let out = transform
+        .transform_and_record(
+            &[],
+            &messages,
+            &mut journal,
+            &clock,
+            SavingsRecordContext {
+                session_id: "sess-1",
+                provider: "anthropic",
+                model: "claude-opus",
+            },
+        )
+        .unwrap();
+    assert_eq!(out.swapped_tool_results.len(), 1);
+    assert_eq!(journal.entries().len(), 1);
+
+    // Duplicate (session_id, tool_call_id) is ignored.
+    let dup = journal
+        .record_with_clock(
+            &clock,
+            SavingsEntry {
+                timestamp_ms: 0,
+                session_id: "sess-1".to_owned(),
+                provider: "anthropic".to_owned(),
+                model: "claude-opus".to_owned(),
+                tool_call_id: out.swapped_tool_results[0].tool_call_id.clone(),
+                saved_tokens: 999,
+                frame_count: 1,
+            },
+        )
+        .unwrap();
+    assert!(!dup);
+
+    // Zero-token entries are ignored.
+    let zero = journal
+        .record_with_clock(
+            &clock,
+            SavingsEntry {
+                timestamp_ms: 0,
+                session_id: "sess-1".to_owned(),
+                provider: "anthropic".to_owned(),
+                model: "claude-opus".to_owned(),
+                tool_call_id: "call-zero".to_owned(),
+                saved_tokens: 0,
+                frame_count: 1,
+            },
+        )
+        .unwrap();
+    assert!(!zero);
+
+    // Adding 3 more unique entries evicts the oldest so `entries.len() <= max_entries (3)`.
+    for idx in 1..=3u64 {
+        let added = journal
+            .record_with_clock(
+                &clock,
+                SavingsEntry {
+                    timestamp_ms: 0,
+                    session_id: "sess-1".to_owned(),
+                    provider: "openai".to_owned(),
+                    model: "gpt-5".to_owned(),
+                    tool_call_id: format!("call-{idx}"),
+                    saved_tokens: 1_000 * idx,
+                    frame_count: 1,
+                },
+            )
+            .unwrap();
+        assert!(added);
+    }
+    assert_eq!(journal.entries().len(), 3);
+    assert_eq!(journal.entries()[0].tool_call_id, "call-1");
+    assert_eq!(journal.entries()[2].tool_call_id, "call-3");
+    assert!(journal.persisted_bytes() <= cfg.max_bytes);
+    assert_eq!(journal.summary().total_saved_tokens, 6_000);
+
+    // Reload from disk verifies atomic persistence and owner-private mode (0600 on Unix).
+    let reloaded =
+        SavingsJournal::open_confined(&boundary, "state/snapcompact-savings.jsonl", cfg).unwrap();
+    assert_eq!(reloaded.entries(), journal.entries());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(journal.path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let link_path = temp.path().join("state/symlink-journal.jsonl");
+        std::os::unix::fs::symlink(journal.path(), &link_path).unwrap();
+        assert!(matches!(
+            SavingsJournal::open(link_path, SavingsJournalConfig::default()),
+            Err(SnapcompactError::PathConfinement(_))
+        ));
+    }
+}
+
+#[test]
+fn inline_transform_swaps_multiple_tool_results_in_one_message_and_redacts_lifted_read_headers() {
+    let header_secret = "sk-proj-HeaderSecretValue1234567890";
+    let read_body = format!(
+        "[configs/{header_secret}.toml#1A2B]\n{}",
+        (1..=220)
+            .map(|line| format!("{line}:    let field_{line} = \"value\";"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let grep_body = "matching grep entry for module check ".repeat(140);
+
+    // Single CanonicalMessage containing TWO distinct eligible ToolResult blocks.
+    let multi_result_msg = CanonicalMessage {
+        entry_id: 2,
+        parent_entry_id: Some(1),
+        turn_id: TurnId::new(2),
+        role: MessageRole::Tool,
+        content: vec![
+            ContentBlock::ToolResult(ToolResultBlock {
+                logical_call_id: LogicalCallId::new(301),
+                provider_call_id: None,
+                provider_item_id: None,
+                tool_name: "grep".to_owned(),
+                outcome: ToolOutcome::Completed {
+                    output: ToolOutput::text(grep_body),
+                },
+            }),
+            ContentBlock::ToolResult(ToolResultBlock {
+                logical_call_id: LogicalCallId::new(302),
+                provider_call_id: None,
+                provider_item_id: None,
+                tool_name: "read".to_owned(),
+                outcome: ToolOutcome::Completed {
+                    output: ToolOutput {
+                        content_blocks: vec![ContentBlock::Text { text: read_body }],
+                        details_json: json!({ "rowPrefixes": true }),
+                        is_error: false,
+                        artifacts: Vec::new(),
+                    },
+                },
+            }),
+        ],
+        created_at_unix_ms: 2_000,
+        injection_receipts: Vec::new(),
+    };
+
+    let messages = vec![make_user_message(1, "inspect both"), multi_result_msg];
+    let cfg = InlineImagingConfig {
+        image_read_results: true,
+        min_tool_result_tokens: 1_000,
+        frame_token_estimate: 500,
+        raster: SnapRasterConfig {
+            frame_size: 768,
+            cell_width: 8,
+            cell_height: 16,
+            ..SnapRasterConfig::default()
+        },
+        ..InlineImagingConfig::default()
+    };
+    let transform = InlineImageTransform::new(
+        cfg,
+        BitmapFont::builtin(),
+        SnapRedactor::default_strict().unwrap(),
+    )
+    .unwrap();
+    let out = transform.transform(&[], &messages).unwrap();
+
+    assert_eq!(out.swapped_tool_results.len(), 2);
+    assert_eq!(out.swapped_tool_results[0].tool_call_id, "logical_call:301");
+    assert_eq!(out.swapped_tool_results[1].tool_call_id, "logical_call:302");
+
+    // Both ToolResult blocks in out.messages[1] must be swapped independently with distinct frames,
+    // and the lifted read header in ContentBlock::Text must be redacted.
+    let first_ref = match &out.messages[1].content[0] {
+        ContentBlock::ToolResult(res) => match &res.outcome {
+            ToolOutcome::Completed { output } => match &output.content_blocks[1] {
+                ContentBlock::ImageRef { blob_ref, .. } => blob_ref.clone(),
+                other => panic!("expected ImageRef for first result, got {other:?}"),
+            },
+            other => panic!("expected Completed, got {other:?}"),
+        },
+        other => panic!("expected ToolResult, got {other:?}"),
+    };
+    let (second_note, second_ref) = match &out.messages[1].content[1] {
+        ContentBlock::ToolResult(res) => match &res.outcome {
+            ToolOutcome::Completed { output } => {
+                let note = match &output.content_blocks[0] {
+                    ContentBlock::Text { text } => text.clone(),
+                    other => panic!("expected Text note, got {other:?}"),
+                };
+                let bref = match &output.content_blocks[1] {
+                    ContentBlock::ImageRef { blob_ref, .. } => blob_ref.clone(),
+                    other => panic!("expected ImageRef for second result, got {other:?}"),
+                };
+                (note, bref)
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        },
+        other => panic!("expected ToolResult, got {other:?}"),
+    };
+    assert_ne!(first_ref, second_ref);
+    assert!(!second_note.contains(header_secret));
+    assert!(second_note.contains("[REDACTED]"));
+}
+
+#[test]
+fn inline_transform_refuses_silent_truncation_and_enforces_cumulative_byte_budget() {
+    let font = BitmapFont::builtin();
+    let redactor = SnapRedactor::default_strict().unwrap();
+
+    // Frame capacity at 128px with 8x16 cells = 16 * 8 = 128 chars/frame; 1 frame cannot hold 5000 chars.
+    let huge_text = "word ".repeat(1_000);
+    let truncation_cfg = InlineImagingConfig {
+        render_system_prompt: SystemPromptImagingMode::All,
+        max_system_prompt_frames: 1,
+        min_tool_result_tokens: 500,
+        frame_token_estimate: 100,
+        raster: SnapRasterConfig {
+            frame_size: 128,
+            cell_width: 8,
+            cell_height: 16,
+            max_frames: 1,
+            ..SnapRasterConfig::default()
+        },
+        ..InlineImagingConfig::default()
+    };
+    let trunc_transform =
+        InlineImageTransform::new(truncation_cfg, font.clone(), redactor.clone()).unwrap();
+    let messages = vec![
+        make_user_message(1, "go"),
+        make_tool_result_message(2, 401, "grep", ToolOutput::text(huge_text.clone())),
+    ];
+    let out = trunc_transform.transform(&[huge_text], &messages).unwrap();
+    assert!(!out.changed);
+    assert!(!out.system_prompt_swapped);
+    assert_eq!(out.swapped_tool_results.len(), 0);
+
+    // Measure one frame's base64 size, then set `max_total_bytes` to fit 1 swap but NOT 2 swaps.
+    let single_body = "distinct line of searchable payload content ".repeat(100);
+    let probe_raster = SnapRasterConfig {
+        frame_size: 768,
+        cell_width: 8,
+        cell_height: 16,
+        ..SnapRasterConfig::default()
+    };
+    let single_frame =
+        render_snapcompact_png(&single_body, &probe_raster, &font, &redactor).unwrap();
+    let budget_for_one = single_frame.png_base64.len() + 64;
+
+    let budget_cfg = InlineImagingConfig {
+        min_tool_result_tokens: 1_000,
+        frame_token_estimate: 500,
+        raster: SnapRasterConfig {
+            max_total_bytes: budget_for_one,
+            ..probe_raster
+        },
+        ..InlineImagingConfig::default()
+    };
+    let budget_transform = InlineImageTransform::new(budget_cfg, font, redactor).unwrap();
+    let two_results = vec![
+        make_user_message(1, "two large outputs"),
+        make_tool_result_message(2, 402, "grep", ToolOutput::text(single_body.clone())),
+        make_tool_result_message(3, 403, "grep", ToolOutput::text(single_body)),
+    ];
+    let budget_out = budget_transform.transform(&[], &two_results).unwrap();
+    assert_eq!(budget_out.swapped_tool_results.len(), 1);
+    let total_b64: usize = budget_out
+        .rendered_frames
+        .iter()
+        .map(|frame| frame.png_base64.len())
+        .sum();
+    assert!(total_b64 <= budget_for_one);
+}
+
+#[test]
+fn savings_journal_preserves_history_on_oversized_entry_and_rejects_control_only_ids() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("state/bounded.jsonl");
+    let cfg = SavingsJournalConfig {
+        max_entries: 16,
+        max_bytes: 256,
+    };
+    let mut journal = SavingsJournal::open(path.clone(), cfg.clone()).unwrap();
+
+    assert!(
+        journal
+            .record_entry(SavingsEntry {
+                timestamp_ms: 1,
+                session_id: "s1".to_owned(),
+                provider: "p".to_owned(),
+                model: "m".to_owned(),
+                tool_call_id: "c1".to_owned(),
+                saved_tokens: 500,
+                frame_count: 1,
+            })
+            .unwrap()
+    );
+    let bytes_before = std::fs::read(&path).unwrap();
+
+    // An entry whose serialized JSON exceeds `max_bytes` must fail closed WITHOUT wiping history.
+    let oversized_err = journal.record_entry(SavingsEntry {
+        timestamp_ms: 2,
+        session_id: "s1".to_owned(),
+        provider: "p".to_owned(),
+        model: "m".repeat(300),
+        tool_call_id: "c2".to_owned(),
+        saved_tokens: 700,
+        frame_count: 1,
+    });
+    assert!(matches!(
+        oversized_err,
+        Err(SnapcompactError::JournalLimitExceeded { .. })
+    ));
+    assert_eq!(journal.entries().len(), 1);
+    assert_eq!(journal.entries()[0].tool_call_id, "c1");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes_before);
+
+    // ANSI/control-only IDs must be rejected after sanitization instead of persisting as `""`.
+    assert!(
+        !journal
+            .record_entry(SavingsEntry {
+                timestamp_ms: 3,
+                session_id: "\x1b[31m".to_owned(),
+                provider: "p".to_owned(),
+                model: "m".to_owned(),
+                tool_call_id: "c3".to_owned(),
+                saved_tokens: 500,
+                frame_count: 1,
+            })
+            .unwrap()
+    );
+    assert_eq!(journal.entries().len(), 1);
+
+    // Loading a journal containing an ANSI-only ID fails closed as JournalCorrupted.
+    let bad_path = temp.path().join("bad.jsonl");
+    std::fs::write(
+        &bad_path,
+        "{\"timestamp_ms\":1,\"session_id\":\"\\u001b[31m\",\"provider\":\"p\",\"model\":\"m\",\"tool_call_id\":\"c1\",\"saved_tokens\":10,\"frame_count\":1}\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        SavingsJournal::open(bad_path, cfg),
+        Err(SnapcompactError::JournalCorrupted { .. })
+    ));
+}

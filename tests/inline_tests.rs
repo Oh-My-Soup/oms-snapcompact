@@ -1456,6 +1456,6 @@ fn inline_read_imaging_keeps_over_budget_indentation_as_crisp_text() {
     let out = transform.transform(&[], &messages).unwrap();
     assert!(!out.changed);
     assert_eq!(out.messages, messages);
-    assert!(out.rendered_frames.is_empty());
-    assert!(out.swapped_tool_results.is_empty());
+    assert_eq!(out.rendered_frames.len(), 0);
+    assert_eq!(out.swapped_tool_results.len(), 0);
 }

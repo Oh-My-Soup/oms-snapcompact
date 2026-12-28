@@ -333,6 +333,56 @@ pub(crate) fn wrap_doc_lines(text: &str, col_width: usize, wide_cells: bool) -> 
     lines
 }
 
+struct PreserveWrapState {
+    col_width: usize,
+    wide_cells: bool,
+    max_lines: usize,
+    lines: Vec<String>,
+    current_line: String,
+    current_cells: usize,
+    has_non_ws: bool,
+}
+
+impl PreserveWrapState {
+    fn new(col_width: usize, wide_cells: bool, max_lines: usize, text_len: usize) -> Self {
+        Self {
+            col_width,
+            wide_cells,
+            max_lines,
+            lines: Vec::with_capacity(max_lines.min(text_len.saturating_add(1))),
+            current_line: String::new(),
+            current_cells: 0,
+            has_non_ws: false,
+        }
+    }
+
+    fn push_line(&mut self) -> bool {
+        self.lines.push(std::mem::take(&mut self.current_line));
+        self.current_cells = 0;
+        self.has_non_ws = false;
+        self.lines.len() >= self.max_lines
+    }
+
+    fn append_word_char(&mut self, ch: char) -> bool {
+        let units = char_cell_units(ch, self.wide_cells);
+        if units > self.col_width {
+            return false;
+        }
+        if self.current_cells > 0
+            && self.current_cells.saturating_add(units) > self.col_width
+            && self.push_line()
+        {
+            return true;
+        }
+        self.current_line.push(ch);
+        self.current_cells = self.current_cells.saturating_add(units);
+        if units > 0 {
+            self.has_non_ws = true;
+        }
+        false
+    }
+}
+
 /// Wrap raw text into at most `max_lines` cell-bounded document lines while preserving explicit
 /// line breaks (`\r\n`, `\n`, `\r`, `U+2028`, `U+2029`), blank lines, indentation, spaces, and
 /// tabs.
@@ -349,10 +399,7 @@ fn wrap_doc_lines_preserving_whitespace(
         return Vec::new();
     }
 
-    let mut lines = Vec::with_capacity(max_lines.min(text.len().saturating_add(1)));
-    let mut cur_line = String::new();
-    let mut cur_cells: usize = 0;
-    let mut cur_has_non_ws = false;
+    let mut state = PreserveWrapState::new(col_width, wide_cells, max_lines, text.len());
     let mut chars = text.chars().peekable();
 
     while let Some(&first_ch) = chars.peek() {
@@ -361,11 +408,9 @@ fn wrap_doc_lines_preserving_whitespace(
             if first_ch == '\r' && chars.peek() == Some(&'\n') {
                 chars.next();
             }
-            if push_preserved_line(&mut lines, &mut cur_line, max_lines) {
-                return lines;
+            if state.push_line() {
+                return state.lines;
             }
-            cur_cells = 0;
-            cur_has_non_ws = false;
             continue;
         }
 
@@ -375,15 +420,14 @@ fn wrap_doc_lines_preserving_whitespace(
             if units > col_width {
                 continue;
             }
-            if cur_cells > 0 && cur_cells.saturating_add(units) > col_width {
-                if push_preserved_line(&mut lines, &mut cur_line, max_lines) {
-                    return lines;
-                }
-                cur_cells = 0;
-                cur_has_non_ws = false;
+            if state.current_cells > 0
+                && state.current_cells.saturating_add(units) > col_width
+                && state.push_line()
+            {
+                return state.lines;
             }
-            cur_line.push(first_ch);
-            cur_cells = cur_cells.saturating_add(units);
+            state.current_line.push(first_ch);
+            state.current_cells = state.current_cells.saturating_add(units);
             continue;
         }
 
@@ -414,44 +458,31 @@ fn wrap_doc_lines_preserving_whitespace(
             continue;
         }
         if !word_is_long {
-            if cur_cells.saturating_add(word_cells) <= col_width {
-                cur_line.push_str(&word);
-                cur_cells = cur_cells.saturating_add(word_cells);
+            if state.current_cells.saturating_add(word_cells) <= col_width {
+                state.current_line.push_str(&word);
+                state.current_cells = state.current_cells.saturating_add(word_cells);
                 if word_cells > 0 {
-                    cur_has_non_ws = true;
+                    state.has_non_ws = true;
                 }
                 continue;
             }
-            if cur_cells > 0 && push_preserved_line(&mut lines, &mut cur_line, max_lines) {
-                return lines;
+            if state.current_cells > 0 && state.push_line() {
+                return state.lines;
             }
-            cur_line.push_str(&word);
-            cur_cells = word_cells;
+            state.current_line.push_str(&word);
+            state.current_cells = word_cells;
             if word_cells > 0 {
-                cur_has_non_ws = true;
+                state.has_non_ws = true;
             }
             continue;
         }
 
-        if cur_cells > 0 && cur_has_non_ws {
-            if push_preserved_line(&mut lines, &mut cur_line, max_lines) {
-                return lines;
-            }
-            cur_cells = 0;
-            cur_has_non_ws = false;
+        if state.current_cells > 0 && state.has_non_ws && state.push_line() {
+            return state.lines;
         }
         for word_ch in word.chars() {
-            if append_preserved_word_char(
-                word_ch,
-                col_width,
-                wide_cells,
-                max_lines,
-                &mut lines,
-                &mut cur_line,
-                &mut cur_cells,
-                &mut cur_has_non_ws,
-            ) {
-                return lines;
+            if state.append_word_char(word_ch) {
+                return state.lines;
             }
         }
         while let Some(&word_ch) = chars.peek() {
@@ -459,63 +490,16 @@ fn wrap_doc_lines_preserving_whitespace(
                 break;
             }
             chars.next();
-            if append_preserved_word_char(
-                word_ch,
-                col_width,
-                wide_cells,
-                max_lines,
-                &mut lines,
-                &mut cur_line,
-                &mut cur_cells,
-                &mut cur_has_non_ws,
-            ) {
-                return lines;
+            if state.append_word_char(word_ch) {
+                return state.lines;
             }
         }
     }
 
-    if lines.len() < max_lines {
-        lines.push(cur_line);
+    if state.lines.len() < max_lines {
+        state.lines.push(state.current_line);
     }
-    lines
-}
-
-fn push_preserved_line(lines: &mut Vec<String>, cur_line: &mut String, max_lines: usize) -> bool {
-    lines.push(std::mem::take(cur_line));
-    lines.len() >= max_lines
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "keeps the streaming wrapper state explicit without allocating a state object"
-)]
-fn append_preserved_word_char(
-    ch: char,
-    col_width: usize,
-    wide_cells: bool,
-    max_lines: usize,
-    lines: &mut Vec<String>,
-    cur_line: &mut String,
-    cur_cells: &mut usize,
-    cur_has_non_ws: &mut bool,
-) -> bool {
-    let units = char_cell_units(ch, wide_cells);
-    if units > col_width {
-        return false;
-    }
-    if *cur_cells > 0 && cur_cells.saturating_add(units) > col_width {
-        if push_preserved_line(lines, cur_line, max_lines) {
-            return true;
-        }
-        *cur_cells = 0;
-        *cur_has_non_ws = false;
-    }
-    cur_line.push(ch);
-    *cur_cells = cur_cells.saturating_add(units);
-    if units > 0 {
-        *cur_has_non_ws = true;
-    }
-    false
+    state.lines
 }
 
 /// Paginate wrapped document lines into two-column pages (`2 * rows` lines per page), clamped to

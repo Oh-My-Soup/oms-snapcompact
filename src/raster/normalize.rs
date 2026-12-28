@@ -271,6 +271,16 @@ pub(crate) fn paginate_grid_cells(
     pages
 }
 
+/// Wrapping mode for two-column document pagination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DocWrapMode {
+    /// Collapse whitespace runs and word-wrap normalized prose (`normalize_input = true`).
+    CollapsedWhitespace,
+    /// Preserve explicit line breaks, blank lines, indentation, spaces, and tabs while wrapping
+    /// lines to `col_width` cells (`normalize_input = false`).
+    PreserveWhitespace,
+}
+
 /// Word-wrap normalized text into lines fitting `col_width` cells for two-column document frames.
 pub(crate) fn wrap_doc_lines(text: &str, col_width: usize, wide_cells: bool) -> Vec<String> {
     if col_width == 0 {
@@ -323,6 +333,156 @@ pub(crate) fn wrap_doc_lines(text: &str, col_width: usize, wide_cells: bool) -> 
     lines
 }
 
+/// Wrap raw text into lines fitting `col_width` cells for two-column document frames while
+/// preserving explicit line breaks (`\r\n`, `\n`, `\r`, `U+2028`, `U+2029`), blank lines, leading
+/// indentation, multiple spaces, and tabs.
+pub(crate) fn wrap_doc_lines_preserving_whitespace(
+    text: &str,
+    col_width: usize,
+    wide_cells: bool,
+) -> Vec<String> {
+    if col_width == 0 || text.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    for physical_line in split_raw_physical_lines(text) {
+        wrap_preserving_physical_line(physical_line, col_width, wide_cells, &mut lines);
+    }
+    lines
+}
+
+fn split_raw_physical_lines(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut physical_lines = Vec::new();
+    let mut line_start: usize = 0;
+    let mut iter = text.char_indices().peekable();
+
+    while let Some((byte_idx, ch)) = iter.next() {
+        if !is_line_break(ch) {
+            continue;
+        }
+        if let Some(slice) = text.get(line_start..byte_idx) {
+            physical_lines.push(slice);
+        }
+        let mut next_start = byte_idx.saturating_add(ch.len_utf8());
+        if ch == '\r' && iter.peek().is_some_and(|&(_, next_ch)| next_ch == '\n') {
+            if let Some((lf_idx, lf_ch)) = iter.next() {
+                next_start = lf_idx.saturating_add(lf_ch.len_utf8());
+            }
+        }
+        line_start = next_start;
+    }
+
+    if let Some(tail) = text.get(line_start..) {
+        physical_lines.push(tail);
+    }
+    physical_lines
+}
+
+fn wrap_preserving_physical_line(
+    physical_line: &str,
+    col_width: usize,
+    wide_cells: bool,
+    lines: &mut Vec<String>,
+) {
+    if physical_line.is_empty() {
+        lines.push(String::new());
+        return;
+    }
+
+    let mut cur_line = String::new();
+    let mut cur_cells: usize = 0;
+    let mut cur_has_non_ws = false;
+    let mut chars = physical_line.chars().peekable();
+
+    while let Some(&first_ch) = chars.peek() {
+        if first_ch.is_whitespace() {
+            while let Some(&ws_ch) = chars.peek() {
+                if !ws_ch.is_whitespace() {
+                    break;
+                }
+                chars.next();
+                let units = char_cell_units(ws_ch, wide_cells);
+                if units > col_width {
+                    continue;
+                }
+                if cur_cells > 0 && cur_cells.saturating_add(units) > col_width {
+                    lines.push(cur_line);
+                    cur_line = String::new();
+                    cur_cells = 0;
+                    cur_has_non_ws = false;
+                }
+                cur_line.push(ws_ch);
+                cur_cells = cur_cells.saturating_add(units);
+            }
+            continue;
+        }
+
+        let mut word = String::new();
+        let mut word_cells: usize = 0;
+        while let Some(&word_ch) = chars.peek() {
+            if word_ch.is_whitespace() {
+                break;
+            }
+            chars.next();
+            let units = char_cell_units(word_ch, wide_cells);
+            if units > col_width {
+                continue;
+            }
+            word.push(word_ch);
+            word_cells = word_cells.saturating_add(units);
+        }
+
+        if word.is_empty() {
+            continue;
+        }
+
+        if cur_cells.saturating_add(word_cells) <= col_width {
+            cur_line.push_str(&word);
+            cur_cells = cur_cells.saturating_add(word_cells);
+            if word_cells > 0 {
+                cur_has_non_ws = true;
+            }
+            continue;
+        }
+
+        if cur_cells > 0 && (word_cells <= col_width || cur_has_non_ws) {
+            lines.push(cur_line);
+            cur_line = String::new();
+            cur_cells = 0;
+            cur_has_non_ws = false;
+        }
+
+        if word_cells <= col_width {
+            cur_line.push_str(&word);
+            cur_cells = word_cells;
+            if word_cells > 0 {
+                cur_has_non_ws = true;
+            }
+            continue;
+        }
+
+        for ch in word.chars() {
+            let units = char_cell_units(ch, wide_cells);
+            if cur_cells > 0 && cur_cells.saturating_add(units) > col_width {
+                lines.push(cur_line);
+                cur_line = String::new();
+                cur_cells = 0;
+                cur_has_non_ws = false;
+            }
+            cur_line.push(ch);
+            cur_cells = cur_cells.saturating_add(units);
+            if units > 0 {
+                cur_has_non_ws = true;
+            }
+        }
+    }
+
+    lines.push(cur_line);
+}
+
 /// Paginate wrapped document lines into two-column pages (`2 * rows` lines per page), clamped to
 /// `max_frames`.
 pub(crate) fn paginate_doc_pages(
@@ -330,6 +490,7 @@ pub(crate) fn paginate_doc_pages(
     col_width: usize,
     rows: usize,
     wide_cells: bool,
+    wrap_mode: DocWrapMode,
     max_frames: usize,
 ) -> Vec<String> {
     let Some(lines_per_page) = rows.checked_mul(2) else {
@@ -338,7 +499,12 @@ pub(crate) fn paginate_doc_pages(
     if lines_per_page == 0 || max_frames == 0 {
         return Vec::new();
     }
-    let lines = wrap_doc_lines(text, col_width, wide_cells);
+    let lines = match wrap_mode {
+        DocWrapMode::CollapsedWhitespace => wrap_doc_lines(text, col_width, wide_cells),
+        DocWrapMode::PreserveWhitespace => {
+            wrap_doc_lines_preserving_whitespace(text, col_width, wide_cells)
+        }
+    };
     let mut pages = Vec::new();
     let mut dim_open = false;
 

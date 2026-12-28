@@ -25,7 +25,7 @@ pub use self::{
 use self::{
     encode::{encode_indexed_png, render_indexed_pixels},
     layout::Layout,
-    normalize::{paginate_doc_pages, paginate_grid_cells},
+    normalize::{DocWrapMode, paginate_doc_pages, paginate_grid_cells},
 };
 use crate::{error::SnapcompactError, redaction::SnapRedactor};
 
@@ -305,7 +305,7 @@ pub fn render_text_frames(
         return Ok(Vec::new());
     }
 
-    let pages = paginate_for_grid(&normalized, grid, config.wide_cells, config.max_frames);
+    let pages = paginate_for_grid(&normalized, grid, config, config.max_frames);
     let mut frames = Vec::with_capacity(pages.len());
     let mut cumulative_base64_bytes: usize = 0;
 
@@ -345,7 +345,7 @@ pub fn estimate_frame_count(
     if normalized.is_empty() {
         return Ok(0);
     }
-    let pages = paginate_for_grid(&normalized, grid, config.wide_cells, config.max_frames);
+    let pages = paginate_for_grid(&normalized, grid, config, config.max_frames);
     Ok(pages.len())
 }
 
@@ -367,7 +367,7 @@ pub fn measure_untruncated_frame_count(
         return Ok(Some(0));
     }
     let probe_limit = effective_cap.saturating_add(1);
-    let pages = paginate_for_grid(&normalized, grid, config.wide_cells, probe_limit);
+    let pages = paginate_for_grid(&normalized, grid, config, probe_limit);
     if pages.len() > effective_cap {
         Ok(None)
     } else {
@@ -398,6 +398,14 @@ fn redact_and_normalize(
     Ok((final_text, first_redacted || second_redacted))
 }
 
+fn doc_wrap_mode(normalize_input: bool) -> DocWrapMode {
+    if normalize_input {
+        DocWrapMode::CollapsedWhitespace
+    } else {
+        DocWrapMode::PreserveWhitespace
+    }
+}
+
 fn prepare_single_frame_text(
     text: &str,
     grid: GridGeometry,
@@ -406,10 +414,17 @@ fn prepare_single_frame_text(
 ) -> Result<(String, bool), SnapcompactError> {
     let (normalized, redacted) = redact_and_normalize(text, config, redactor)?;
     let mut prepared = if grid.doc_columns {
-        paginate_doc_pages(&normalized, grid.doc_col_w, grid.rows, config.wide_cells, 1)
-            .into_iter()
-            .next()
-            .unwrap_or_default()
+        paginate_doc_pages(
+            &normalized,
+            grid.doc_col_w,
+            grid.rows,
+            config.wide_cells,
+            doc_wrap_mode(config.normalize_input),
+            1,
+        )
+        .into_iter()
+        .next()
+        .unwrap_or_default()
     } else {
         normalized
     };
@@ -422,7 +437,7 @@ fn prepare_single_frame_text(
 fn paginate_for_grid(
     normalized: &str,
     grid: GridGeometry,
-    wide_cells: bool,
+    config: &SnapRasterConfig,
     max_frames: usize,
 ) -> Vec<String> {
     if grid.doc_columns {
@@ -430,11 +445,18 @@ fn paginate_for_grid(
             normalized,
             grid.doc_col_w,
             grid.rows,
-            wide_cells,
+            config.wide_cells,
+            doc_wrap_mode(config.normalize_input),
             max_frames,
         )
     } else {
-        paginate_grid_cells(normalized, grid.cols, grid.rows, wide_cells, max_frames)
+        paginate_grid_cells(
+            normalized,
+            grid.cols,
+            grid.rows,
+            config.wide_cells,
+            max_frames,
+        )
     }
 }
 

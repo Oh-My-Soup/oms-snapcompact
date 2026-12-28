@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 pub const TOOL_RESULT_FRAME_NOTE: &str = "[Tool result text: compacted PNG frame(s) immediately below; read as verbatim output except labeled source-image position markers. Matching original images follow the frames. Image delivery: deliberate harness context-saving behavior, not malfunction. NEVER re-run call or report tool issue.]";
 
 /// Legend explaining count-bracket indentation when one or more rows were encoded.
-const INDENT_BRACKET_LEGEND: &str = "[Indentation: frames do not print whitespace, so each line's leading indentation is drawn as a bracket after its line-number prefix (`N:`, `N|`, `N-M:`, `N-M|`), or at line start: `[»3]` = 3 tab characters, `[·8]` = 8 spaces, `[»1·2]` = 1 tab then 2 spaces, `[0]` = no indentation (marks a line whose own text starts with such a bracket, or with a number and `:`/`|` before one). Only the first bracket after the prefix is indentation; lines without one have none. Write real tabs/spaces in edits, never the bracket.]";
+const INDENT_BRACKET_LEGEND: &str = "[Indentation: frames do not print whitespace, so each line's leading indentation is drawn as one or more consecutive count brackets after its line-number prefix (`N:`, `N|`, `N-M:`, `N-M|`), or at line start: `[»3]` = 3 tab characters, `[·8]` = 8 spaces, `[»1·2]` = 1 tab then 2 spaces (long runs split into bounded chunks, e.g. `[·4096][·4]`), `[0]` = end of indentation / no indentation (escapes a line whose own text starts with a count bracket, `[0]`, or a number and `:`/`|` before one). Only leading brackets immediately after the prefix (before any `[0]` terminator or text) are indentation; lines without one have none. Write real tabs/spaces in edits, never the bracket.]";
 
 /// Elision marker emitted between non-contiguous line blocks in `read` output.
 const BRACKET_CONTEXT_ELLIPSIS: &str = "...";
@@ -20,10 +20,20 @@ const BRACKET_CONTEXT_ELLIPSIS: &str = "...";
 /// Symmetric ceiling on total leading whitespace characters encoded into or decoded from a single
 /// indentation count bracket (`CS-37`).
 ///
-/// Lines whose leading whitespace exceeds this ceiling remain literal during encoding so
-/// [`encode_indented_read_brackets`] and [`decode_indented_read_brackets`] stay strictly bounded
-/// and losslessly symmetric for arbitrary inputs.
+/// Leading whitespace runs exceeding this ceiling are encoded end to end as consecutive bounded
+/// bracket chunks of at most `MAX_INDENT_BRACKET_CHARS` characters each, so every emitted bracket
+/// stays strictly bounded while preserving arbitrary indentation through raster normalization and
+/// lossless round-trip decoding.
 pub const MAX_INDENT_BRACKET_CHARS: usize = 4_096;
+
+/// Hard cumulative ceiling on total indentation whitespace characters decoded across a single
+/// [`decode_indented_read_brackets`] call (`CS-37`).
+///
+/// Prevents single-line consecutive-chunk and multi-line count-bracket amplification bombs from
+/// allocating unbounded memory. If decoding a line's leading bracket chain would exceed the
+/// remaining budget, that line fails closed atomically and remains completely literal (including
+/// any trailing `[0]` marker) without allocating expanded whitespace.
+pub const MAX_TOTAL_DECODED_INDENT_CHARS: usize = 1_048_576;
 
 /// Output of [`encode_indented_read_brackets`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,12 +50,14 @@ pub struct EncodedReadBrackets {
     pub numbered_rows: bool,
 }
 
-/// Encode leading indentation in a `read` tool result as count brackets (`[»T·S]` / `[0]`) and
-/// lift any canonical `[path#TAG]` snapshot header out to text.
+/// Encode leading indentation in a `read` tool result as bounded count brackets (`[»T·S]` / `[0]`)
+/// and lift any canonical `[path#TAG]` snapshot header out to text.
 ///
-/// Leading whitespace runs totaling at most [`MAX_INDENT_BRACKET_CHARS`] characters are encoded
-/// into a single count bracket; deeper leading whitespace stays literal so encoding and decoding
-/// enforce one symmetric ceiling (`CS-37`) and remain losslessly round-trippable.
+/// Leading whitespace runs of any length are split end to end into consecutive count-bracket
+/// chunks of at most [`MAX_INDENT_BRACKET_CHARS`] characters each (`CS-37`), terminating with `[0]`
+/// whenever the remaining line content itself opens with a count bracket or `[0]`, so downstream
+/// raster normalization never trims deep indentation and [`decode_indented_read_brackets`]
+/// round-trips losslessly.
 ///
 /// Pass `row_prefixes = Some(false)` for raw/unnumbered reads so leading `[path#TAG]` or `200:`
 /// lines are treated strictly as file content rather than read metadata.
@@ -79,15 +91,18 @@ pub fn encode_indented_read_brackets(
         body.push_str(prefix);
 
         let indent_bytes = leading_indent_bytes(after_prefix);
-        if indent_bytes > 0 && indent_bytes <= MAX_INDENT_BRACKET_CHARS {
+        if indent_bytes > 0 {
             if let Some((indent, remainder)) = after_prefix.split_at_checked(indent_bytes) {
-                body.push_str(&format_indent_bracket(indent));
+                append_chunked_indent_brackets(&mut body, indent);
+                if starts_with_count_bracket(remainder) {
+                    body.push_str("[0]");
+                }
                 body.push_str(remainder);
                 indented = true;
             } else {
                 body.push_str(after_prefix);
             }
-        } else if indent_bytes == 0 && needs_zero_bracket_escape(after_prefix) {
+        } else if needs_zero_bracket_escape(after_prefix) {
             body.push_str("[0]");
             body.push_str(after_prefix);
             indented = true;
@@ -115,9 +130,17 @@ pub fn encode_indented_read_brackets(
     }
 }
 
-/// Decode a count-bracket-encoded `read` body back into exact leading tabs and spaces.
+/// Decode a count-bracket-encoded `read` body back into exact leading tabs and spaces while
+/// enforcing the cumulative [`MAX_TOTAL_DECODED_INDENT_CHARS`] anti-amplification ceiling
+/// (`CS-37`).
+///
+/// Each line's leading bracket chain is pre-scanned without allocation before reserving output
+/// capacity; if expanding a line's chain would exceed the remaining ceiling, that line fails
+/// closed atomically by leaving its content after the row prefix completely literal.
 pub fn decode_indented_read_brackets(body: &str, numbered_rows: bool) -> String {
     let mut out = String::with_capacity(body.len());
+    let mut total_decoded: usize = 0;
+
     for (line_idx, line) in body.split('\n').enumerate() {
         if line_idx > 0 {
             out.push('\n');
@@ -129,16 +152,49 @@ pub fn decode_indented_read_brackets(body: &str, numbered_rows: bool) -> String 
         };
         out.push_str(prefix);
 
-        if let Some(stripped_zero) = after_prefix.strip_prefix("[0]") {
-            out.push_str(stripped_zero);
+        let remaining_budget = MAX_TOTAL_DECODED_INDENT_CHARS.saturating_sub(total_decoded);
+        let mut scan_rest = after_prefix;
+        let mut line_decoded: usize = 0;
+        let mut budget_exceeded = false;
+
+        while let Some((chunk_chars, next_rest)) = scan_leading_count_bracket(scan_rest) {
+            match line_decoded.checked_add(chunk_chars) {
+                Some(next_total) if next_total <= remaining_budget => {
+                    line_decoded = next_total;
+                    scan_rest = next_rest;
+                }
+                _ => {
+                    budget_exceeded = true;
+                    break;
+                }
+            }
+        }
+
+        if budget_exceeded {
+            out.push_str(after_prefix);
             continue;
         }
-        if let Some((decoded_indent, remainder)) = parse_leading_count_bracket(after_prefix) {
-            out.push_str(&decoded_indent);
-            out.push_str(remainder);
-        } else {
-            out.push_str(after_prefix);
+
+        if line_decoded > 0 {
+            out.reserve(line_decoded);
+            total_decoded = total_decoded.saturating_add(line_decoded);
+            let mut emit_rest = after_prefix;
+            while emit_rest.len() > scan_rest.len() {
+                let Some((_, next_rest)) =
+                    parse_leading_count_bracket_with(emit_rest, |fill_char, count| {
+                        for _ in 0..count {
+                            out.push(fill_char);
+                        }
+                    })
+                else {
+                    break;
+                };
+                emit_rest = next_rest;
+            }
         }
+
+        let tail = scan_rest.strip_prefix("[0]").unwrap_or(scan_rest);
+        out.push_str(tail);
     }
     out
 }
@@ -262,8 +318,20 @@ fn leading_indent_bytes(text: &str) -> usize {
     len
 }
 
-fn format_indent_bracket(indent: &str) -> String {
-    let mut out = String::from("[");
+fn append_chunked_indent_brackets(out: &mut String, indent: &str) {
+    let mut rest = indent;
+    while !rest.is_empty() {
+        let chunk_len = rest.len().min(MAX_INDENT_BRACKET_CHARS);
+        let Some((chunk, tail)) = rest.split_at_checked(chunk_len) else {
+            break;
+        };
+        append_indent_bracket(out, chunk);
+        rest = tail;
+    }
+}
+
+fn append_indent_bracket(out: &mut String, indent: &str) {
+    out.push('[');
     let mut chars = indent.chars().peekable();
     while let Some(ch) = chars.next() {
         let mut run_len: usize = 1;
@@ -276,7 +344,6 @@ fn format_indent_bracket(indent: &str) -> String {
         out.push_str(&run_len.to_string());
     }
     out.push(']');
-    out
 }
 
 fn needs_zero_bracket_escape(text: &str) -> bool {
@@ -293,10 +360,17 @@ fn starts_with_count_bracket(text: &str) -> bool {
     if text.starts_with("[0]") {
         return true;
     }
-    parse_leading_count_bracket(text).is_some()
+    scan_leading_count_bracket(text).is_some()
 }
 
-fn parse_leading_count_bracket(text: &str) -> Option<(String, &str)> {
+fn scan_leading_count_bracket(text: &str) -> Option<(usize, &str)> {
+    parse_leading_count_bracket_with(text, |_, _| {})
+}
+
+fn parse_leading_count_bracket_with<F>(text: &str, mut on_run: F) -> Option<(usize, &str)>
+where
+    F: FnMut(char, usize),
+{
     let inner_and_rest = text.strip_prefix('[')?;
     let close_pos = inner_and_rest.find(']')?;
     let (inner, after_close) = inner_and_rest.split_at_checked(close_pos)?;
@@ -305,7 +379,6 @@ fn parse_leading_count_bracket(text: &str) -> Option<(String, &str)> {
         return None;
     }
 
-    let mut runs = Vec::new();
     let mut total_chars: usize = 0;
     let mut chars = inner.chars().peekable();
     while let Some(marker) = chars.next() {
@@ -337,14 +410,8 @@ fn parse_leading_count_bracket(text: &str) -> Option<(String, &str)> {
         if total_chars > MAX_INDENT_BRACKET_CHARS {
             return None;
         }
-        runs.push((fill_char, count));
+        on_run(fill_char, count);
     }
 
-    let mut decoded = String::with_capacity(total_chars);
-    for (fill_char, count) in runs {
-        for _ in 0..count {
-            decoded.push(fill_char);
-        }
-    }
-    Some((decoded, remainder))
+    Some((total_chars, remainder))
 }

@@ -10,7 +10,8 @@ use oms_snapcompact::{
     raster::{
         BitmapFont, DEFAULT_BYTE_BUDGET, DIM_OFF, DIM_ON, GlyphBitmap, InkVariant,
         MAX_FONT_GLYPH_DIM, MAX_FRAME_DIM, MAX_FRAMES, MIN_FRAME_HEIGHT, NEWLINE_GLYPH,
-        SnapFramePlanSlice, SnapRasterConfig, SnapShapePreset, decode_png_rgb, render_plan_frames,
+        SnapFramePlanSlice, SnapRasterConfig, SnapShapePreset, decode_png_rgb,
+        estimate_frame_count, measure_untruncated_frame_count, render_plan_frames,
         render_snapcompact_png, render_text_frames,
     },
 };
@@ -534,4 +535,327 @@ fn two_column_single_frame_wraps_text_when_normalize_input_is_disabled() {
     assert_eq!(planned.len(), 1);
     assert_eq!(planned[0].chars_rendered, 300);
     assert_eq!(planned[0].png_bytes, wrapped.png_bytes);
+}
+
+#[test]
+fn two_column_raw_mode_preserves_spaces_tabs_indentation_and_blank_lines_while_wrapping() {
+    let font = BitmapFont::builtin();
+    let redactor = SnapRedactor::default_strict().unwrap();
+
+    // 256px / 8x16 -> 32 cols, gutter = 3, doc_col_w = 14, rows = 16 (32 lines/page).
+    let raw_cfg = SnapRasterConfig {
+        frame_size: 256,
+        normalize_input: false,
+        ..SnapRasterConfig::for_preset(SnapShapePreset::Doc8x16Bw)
+    };
+    let normalized_cfg = SnapRasterConfig {
+        normalize_input: true,
+        ..raw_cfg.clone()
+    };
+
+    let cell_has_color =
+        |img: &oms_snapcompact::raster::DecodedPng, col: u32, row: u32, rgb: [u8; 3]| -> bool {
+            (row * 16..(row + 1) * 16)
+                .any(|py| (col * 8..(col + 1) * 8).any(|px| img.pixel_rgb(px, py) == Some(rgb)))
+        };
+    let region_all_white = |img: &oms_snapcompact::raster::DecodedPng,
+                            col_range: std::ops::Range<u32>,
+                            row_range: std::ops::Range<u32>|
+     -> bool {
+        row_range.clone().all(|row| {
+            (row * 16..(row + 1) * 16).all(|py| {
+                (col_range.start * 8..col_range.end * 8)
+                    .all(|px| img.pixel_rgb(px, py) == Some([255, 255, 255]))
+            })
+        })
+    };
+
+    // Leading spaces, leading tabs, consecutive blank lines, and internal spaces/tabs must all be
+    // preserved verbatim in raw two-column mode rather than collapsed by `split_whitespace`.
+    let structured = "    lead\n\t\ttabbed\n\n\na   b\t\tc\n\n\nend";
+    let single = render_snapcompact_png(structured, &raw_cfg, &font, &redactor).unwrap();
+    let multi = render_text_frames(structured, &raw_cfg, &font, &redactor).unwrap();
+    let planned = render_plan_frames(
+        &[SnapFramePlanSlice {
+            frame_index: 0,
+            text: structured.to_owned(),
+            config: raw_cfg.clone(),
+        }],
+        &font,
+        &redactor,
+        4,
+        DEFAULT_BYTE_BUDGET,
+    )
+    .unwrap();
+    assert_eq!(multi.len(), 1);
+    assert_eq!(planned.len(), 1);
+    assert_eq!(single.png_bytes, multi[0].png_bytes);
+    assert_eq!(single.png_bytes, planned[0].png_bytes);
+    // 8 physical lines (rows 0..=7) * 16px = 128px height.
+    assert_eq!(single.height, 8 * 16);
+    assert_eq!(
+        single.chars_rendered,
+        structured.chars().filter(|&ch| ch != '\n').count()
+    );
+
+    let decoded = decode_png_rgb(&single.png_bytes).unwrap();
+    // Row 0: "    lead" -> cols 0..4 white, col 4 has 'l'.
+    assert!(region_all_white(&decoded, 0..4, 0..1));
+    assert!(cell_has_color(&decoded, 4, 0, [0, 0, 0]));
+    // Row 1: "\t\ttabbed" -> cols 0..2 white, col 2 has 't'.
+    assert!(region_all_white(&decoded, 0..2, 1..2));
+    assert!(cell_has_color(&decoded, 2, 1, [0, 0, 0]));
+    // Rows 2..4: two blank lines completely white.
+    assert!(region_all_white(&decoded, 0..14, 2..4));
+    // Row 4: "a   b\t\tc" -> 'a' at 0, 3 spaces at 1..4, 'b' at 4, 2 tabs at 5..7, 'c' at 7.
+    assert!(cell_has_color(&decoded, 0, 4, [0, 0, 0]));
+    assert!(region_all_white(&decoded, 1..4, 4..5));
+    assert!(cell_has_color(&decoded, 4, 4, [0, 0, 0]));
+    assert!(region_all_white(&decoded, 5..7, 4..5));
+    assert!(cell_has_color(&decoded, 7, 4, [0, 0, 0]));
+    // Rows 5..7: two blank lines completely white.
+    assert!(region_all_white(&decoded, 0..14, 5..7));
+    // Row 7: "end" starts at col 0.
+    assert!(cell_has_color(&decoded, 0, 7, [0, 0, 0]));
+
+    // Contrast against normalized mode and collapsed whitespace: pixels must differ.
+    let normalized_frame =
+        render_snapcompact_png(structured, &normalized_cfg, &font, &redactor).unwrap();
+    let collapsed_frame =
+        render_snapcompact_png("lead tabbed a b c end", &raw_cfg, &font, &redactor).unwrap();
+    assert_ne!(single.png_bytes, normalized_frame.png_bytes);
+    assert_ne!(single.png_bytes, collapsed_frame.png_bytes);
+
+    // CRLF blank lines preserve the exact same layout as LF blank lines without stray `\r` cells.
+    let lf_blank = render_snapcompact_png("top\n\nbottom", &raw_cfg, &font, &redactor).unwrap();
+    let crlf_blank =
+        render_snapcompact_png("top\r\n\r\nbottom", &raw_cfg, &font, &redactor).unwrap();
+    assert_eq!(lf_blank.png_bytes, crlf_blank.png_bytes);
+
+    // Long indented line exceeding doc_col_w (4 spaces + 25 'X's = 29 cells across 3 rows) wraps
+    // cleanly while preserving leading indentation on row 0 and dropping zero characters.
+    let long_indented = format!("    {}", "X".repeat(25));
+    let long_frame = render_snapcompact_png(&long_indented, &raw_cfg, &font, &redactor).unwrap();
+    let long_multi = render_text_frames(&long_indented, &raw_cfg, &font, &redactor).unwrap();
+    assert_eq!(long_multi.len(), 1);
+    assert_eq!(long_frame.png_bytes, long_multi[0].png_bytes);
+    assert_eq!(long_frame.chars_rendered, 29);
+    let long_img = decode_png_rgb(&long_frame.png_bytes).unwrap();
+    assert!(region_all_white(&long_img, 0..4, 0..1));
+    assert!(cell_has_color(&long_img, 4, 0, [0, 0, 0]));
+    assert!(cell_has_color(&long_img, 13, 0, [0, 0, 0]));
+    assert!(cell_has_color(&long_img, 0, 1, [0, 0, 0]));
+    assert!(cell_has_color(&long_img, 13, 1, [0, 0, 0]));
+    assert!(cell_has_color(&long_img, 0, 2, [0, 0, 0]));
+    assert!(region_all_white(&long_img, 1..14, 2..3));
+
+    // Spilling indented lines into column 2 keeps the gutter white and preserves column 2 indent.
+    let two_col_lines = (0..20)
+        .map(|idx| {
+            if idx % 5 == 2 {
+                String::new()
+            } else {
+                format!("  row{idx:02}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let spill = render_snapcompact_png(&two_col_lines, &raw_cfg, &font, &redactor).unwrap();
+    let spill_img = decode_png_rgb(&spill.png_bytes).unwrap();
+    assert_eq!(spill.height, 256);
+    // Gutter columns 14..17 stay all white across full frame height.
+    assert!(region_all_white(&spill_img, 14..17, 0..16));
+    // Line 16 ("  row16") starts at row 0 of column 2 (cell col 17..19 white, col 19 has 'r').
+    assert!(region_all_white(&spill_img, 17..19, 0..1));
+    assert!(cell_has_color(&spill_img, 19, 0, [0, 0, 0]));
+
+    // Multi-page raw two-column text agrees across render_text_frames, estimate_frame_count, and
+    // measure_untruncated_frame_count while keeping page 0 identical to render_snapcompact_png.
+    let small_raw_cfg = SnapRasterConfig {
+        frame_size: 128,
+        normalize_input: false,
+        ..SnapRasterConfig::for_preset(SnapShapePreset::Doc8x16Bw)
+    };
+    let multi_page_raw = (0..20)
+        .map(|idx| {
+            if idx % 4 == 1 {
+                String::new()
+            } else {
+                format!("  r{idx:02}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let pages = render_text_frames(&multi_page_raw, &small_raw_cfg, &font, &redactor).unwrap();
+    let page0_single =
+        render_snapcompact_png(&multi_page_raw, &small_raw_cfg, &font, &redactor).unwrap();
+    assert_eq!(pages.len(), 2);
+    assert_eq!(pages[0].png_bytes, page0_single.png_bytes);
+    assert_eq!(
+        estimate_frame_count(&multi_page_raw, &small_raw_cfg, &redactor).unwrap(),
+        2
+    );
+    assert_eq!(
+        measure_untruncated_frame_count(&multi_page_raw, &small_raw_cfg, &redactor, 2).unwrap(),
+        Some(2)
+    );
+    assert_eq!(
+        measure_untruncated_frame_count(&multi_page_raw, &small_raw_cfg, &redactor, 1).unwrap(),
+        None
+    );
+
+    // Stopword dimming with normalize_input = false preserves indentation/tabs/blank lines while
+    // still dimming standalone stopwords in gray ink.
+    let dim_raw_cfg = SnapRasterConfig {
+        stopword_dim: true,
+        ..raw_cfg
+    };
+    let dim_text = "  the   cat\n\n\t\tand  dog";
+    let dim_frame = render_snapcompact_png(dim_text, &dim_raw_cfg, &font, &redactor).unwrap();
+    let dim_img = decode_png_rgb(&dim_frame.png_bytes).unwrap();
+    assert!(region_all_white(&dim_img, 0..2, 0..1));
+    assert!(cell_has_color(&dim_img, 2, 0, [128, 128, 128]));
+    assert!(region_all_white(&dim_img, 5..8, 0..1));
+    assert!(cell_has_color(&dim_img, 8, 0, [0, 0, 0]));
+    assert!(region_all_white(&dim_img, 0..14, 1..2));
+    assert!(region_all_white(&dim_img, 0..2, 2..3));
+    assert!(cell_has_color(&dim_img, 2, 2, [128, 128, 128]));
+    assert!(region_all_white(&dim_img, 5..7, 2..3));
+    assert!(cell_has_color(&dim_img, 7, 2, [0, 0, 0]));
+}
+
+#[test]
+fn two_column_raw_mode_handles_standalone_cr_empty_input_cjk_boundaries_and_narrow_columns() {
+    let font = BitmapFont::builtin();
+    let redactor = SnapRedactor::default_strict().unwrap();
+
+    // 256px / 8x16 -> 32 cols, gutter = 3, doc_col_w = 14, rows = 16.
+    let raw_cfg = SnapRasterConfig {
+        frame_size: 256,
+        normalize_input: false,
+        ..SnapRasterConfig::for_preset(SnapShapePreset::Doc8x16Bw)
+    };
+
+    let cell_has_black =
+        |img: &oms_snapcompact::raster::DecodedPng, cell_w: u32, col: u32, row: u32| -> bool {
+            (row * 16..(row + 1) * 16).any(|py| {
+                (col * cell_w..(col + 1) * cell_w)
+                    .any(|px| img.pixel_rgb(px, py) == Some([0, 0, 0]))
+            })
+        };
+    let cell_all_white =
+        |img: &oms_snapcompact::raster::DecodedPng, cell_w: u32, col: u32, row: u32| -> bool {
+            (row * 16..(row + 1) * 16).all(|py| {
+                (col * cell_w..(col + 1) * cell_w)
+                    .all(|px| img.pixel_rgb(px, py) == Some([255, 255, 255]))
+            })
+        };
+
+    // Standalone CR (`\r`), `\r`-only lines, and mixed `\r\r\n` match LF semantics identically
+    // with zero stray `\r` control chars leaked into `chars_rendered`.
+    let lf_two_breaks =
+        render_snapcompact_png("top\n\nbottom", &raw_cfg, &font, &redactor).unwrap();
+    let cr_two_breaks =
+        render_snapcompact_png("top\r\rbottom", &raw_cfg, &font, &redactor).unwrap();
+    assert_eq!(cr_two_breaks.png_bytes, lf_two_breaks.png_bytes);
+    assert_eq!(cr_two_breaks.chars_rendered, 9);
+
+    let single_lf = render_snapcompact_png("\n", &raw_cfg, &font, &redactor).unwrap();
+    let single_cr = render_snapcompact_png("\r", &raw_cfg, &font, &redactor).unwrap();
+    let single_crlf = render_snapcompact_png("\r\n", &raw_cfg, &font, &redactor).unwrap();
+    assert_eq!(single_cr.png_bytes, single_lf.png_bytes);
+    assert_eq!(single_crlf.png_bytes, single_lf.png_bytes);
+    assert_eq!(single_cr.chars_rendered, 0);
+
+    let double_lf = render_snapcompact_png("\n\n", &raw_cfg, &font, &redactor).unwrap();
+    let double_cr = render_snapcompact_png("\r\r", &raw_cfg, &font, &redactor).unwrap();
+    assert_eq!(double_cr.png_bytes, double_lf.png_bytes);
+    assert_eq!(double_cr.chars_rendered, 0);
+
+    let mixed_lf = render_snapcompact_png("a\n\nb", &raw_cfg, &font, &redactor).unwrap();
+    let mixed_cr_crlf = render_snapcompact_png("a\r\r\nb", &raw_cfg, &font, &redactor).unwrap();
+    assert_eq!(mixed_cr_crlf.png_bytes, mixed_lf.png_bytes);
+    assert_eq!(mixed_cr_crlf.chars_rendered, 2);
+
+    let pair_lf = render_snapcompact_png("a\nb", &raw_cfg, &font, &redactor).unwrap();
+    let pair_cr = render_snapcompact_png("a\rb", &raw_cfg, &font, &redactor).unwrap();
+    assert_eq!(pair_cr.png_bytes, pair_lf.png_bytes);
+    assert_eq!(pair_cr.chars_rendered, 2);
+
+    // Empty input in raw two-column mode stays empty and consistent across all entry points.
+    let empty_single = render_snapcompact_png("", &raw_cfg, &font, &redactor).unwrap();
+    assert_eq!(empty_single.chars_rendered, 0);
+    assert_eq!(empty_single.height, MIN_FRAME_HEIGHT);
+    assert_eq!(
+        render_text_frames("", &raw_cfg, &font, &redactor)
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(estimate_frame_count("", &raw_cfg, &redactor).unwrap(), 0);
+    assert_eq!(
+        measure_untruncated_frame_count("", &raw_cfg, &redactor, 4).unwrap(),
+        Some(0)
+    );
+
+    // Wide CJK glyph straddling the 14-cell column boundary (both after spaces and inside a word)
+    // wraps cleanly onto row 1 without overflowing into the gutter or dropping cells.
+    let spaces_then_wide = format!("{}\u{6F22}A", " ".repeat(13));
+    let wide_ws_single =
+        render_snapcompact_png(&spaces_then_wide, &raw_cfg, &font, &redactor).unwrap();
+    let wide_ws_multi = render_text_frames(&spaces_then_wide, &raw_cfg, &font, &redactor).unwrap();
+    assert_eq!(wide_ws_multi.len(), 1);
+    assert_eq!(wide_ws_single.png_bytes, wide_ws_multi[0].png_bytes);
+    assert_eq!(wide_ws_single.chars_rendered, 15);
+    let wide_ws_img = decode_png_rgb(&wide_ws_single.png_bytes).unwrap();
+    for col in 0..14 {
+        assert!(cell_all_white(&wide_ws_img, 8, col, 0));
+    }
+    assert!(cell_has_black(&wide_ws_img, 8, 0, 1));
+    assert!(cell_has_black(&wide_ws_img, 8, 2, 1));
+
+    let word_straddle_wide = "abcdefghijklm\u{6F22}";
+    let straddle_single =
+        render_snapcompact_png(word_straddle_wide, &raw_cfg, &font, &redactor).unwrap();
+    let straddle_multi =
+        render_text_frames(word_straddle_wide, &raw_cfg, &font, &redactor).unwrap();
+    assert_eq!(straddle_multi.len(), 1);
+    assert_eq!(straddle_single.png_bytes, straddle_multi[0].png_bytes);
+    assert_eq!(straddle_single.chars_rendered, 14);
+    let straddle_img = decode_png_rgb(&straddle_single.png_bytes).unwrap();
+    assert!(cell_has_black(&straddle_img, 8, 0, 0));
+    assert!(cell_has_black(&straddle_img, 8, 12, 0));
+    assert!(cell_all_white(&straddle_img, 8, 13, 0));
+    assert!(cell_has_black(&straddle_img, 8, 0, 1));
+
+    // Narrow two-column geometry with `doc_col_w == 1` (`64 / 11 = 5`, `(5 - 3) / 2 = 1`) and
+    // `wide_cells = true`: wide CJK glyphs (2 cells > 1) are safely skipped without looping or
+    // panicking while narrow characters and physical line slots stay intact.
+    let narrow_cfg = SnapRasterConfig {
+        frame_size: 64,
+        cell_width: 11,
+        cell_height: 16,
+        wide_cells: true,
+        columns: 2,
+        normalize_input: false,
+        ..SnapRasterConfig::default()
+    };
+    let narrow_input = "A\u{6F22}B\n\u{6F22}\nC";
+    let narrow_single =
+        render_snapcompact_png(narrow_input, &narrow_cfg, &font, &redactor).unwrap();
+    let narrow_multi = render_text_frames(narrow_input, &narrow_cfg, &font, &redactor).unwrap();
+    assert_eq!(narrow_single.cols, 1);
+    assert_eq!(narrow_multi.len(), 1);
+    assert_eq!(narrow_single.png_bytes, narrow_multi[0].png_bytes);
+    assert_eq!(narrow_single.chars_rendered, 3);
+    let narrow_img = decode_png_rgb(&narrow_single.png_bytes).unwrap();
+    assert!(cell_has_black(&narrow_img, 11, 0, 0));
+    assert!(cell_has_black(&narrow_img, 11, 0, 1));
+    assert!(cell_all_white(&narrow_img, 11, 0, 2));
+    assert!(cell_has_black(&narrow_img, 11, 0, 3));
+
+    let wide_only_narrow =
+        render_snapcompact_png("\u{6F22}", &narrow_cfg, &font, &redactor).unwrap();
+    assert_eq!(wide_only_narrow.cols, 1);
+    assert_eq!(wide_only_narrow.chars_rendered, 0);
 }

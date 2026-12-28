@@ -10,11 +10,15 @@ use oms_sdk::FixedClock;
 use oms_snapcompact::{
     SnapRedactor, SnapRedactorConfig, SnapcompactError,
     inline::{
-        InlineImageTransform, InlineImagingConfig, MAX_INDENT_BRACKET_CHARS, SavingsEntry,
-        SavingsJournal, SavingsJournalConfig, SavingsRecordContext, SystemPromptImagingMode,
-        decode_indented_read_brackets, encode_indented_read_brackets,
+        InlineImageTransform, InlineImagingConfig, MAX_INDENT_BRACKET_CHARS,
+        MAX_TOTAL_DECODED_INDENT_CHARS, SavingsEntry, SavingsJournal, SavingsJournalConfig,
+        SavingsRecordContext, SystemPromptImagingMode, decode_indented_read_brackets,
+        encode_indented_read_brackets,
     },
-    raster::{BitmapFont, SnapRasterConfig, decode_png_rgb, render_snapcompact_png},
+    raster::{
+        BitmapFont, SnapRasterConfig, decode_png_rgb, normalize_for_raster, render_snapcompact_png,
+        render_text_frames,
+    },
 };
 use serde_json::json;
 
@@ -1002,10 +1006,10 @@ fn inline_transform_preserves_artifact_and_redacted_blocks_with_smolscan_placeho
 }
 
 #[test]
-fn indented_read_brackets_enforce_symmetric_limit_for_lossless_roundtrip_and_decode_bounds() {
+fn indented_read_brackets_encode_long_runs_as_bounded_chunks_and_roundtrip_losslessly() {
     assert_eq!(MAX_INDENT_BRACKET_CHARS, 4_096);
 
-    // Exact ceiling (4,096 spaces and 2,048 tabs + 2,048 spaces) encodes into a bracket and
+    // Exact ceiling (4,096 spaces and 2,048 tabs + 2,048 spaces) encodes into a single bracket and
     // decodes back losslessly.
     let exact_spaces = format!("{}exact_limit", " ".repeat(MAX_INDENT_BRACKET_CHARS));
     let exact_encoded = encode_indented_read_brackets(&exact_spaces, Some(false));
@@ -1032,12 +1036,18 @@ fn indented_read_brackets_enforce_symmetric_limit_for_lossless_roundtrip_and_dec
         exact_mixed
     );
 
-    // Above the symmetric ceiling (4,097 spaces, 10,000 spaces, and 2,048 tabs + 2,049 spaces),
-    // encoding leaves leading whitespace literal so decode round-trips losslessly with zero drift.
+    // Above the per-bracket ceiling (4,097 spaces, 10,000 numbered spaces, and 2,048 tabs + 2,049
+    // spaces), encoding splits indentation end to end into consecutive bounded bracket chunks so
+    // raster normalization never trims it and decoding round-trips losslessly.
     let over_by_one = format!("{}over_one", " ".repeat(MAX_INDENT_BRACKET_CHARS + 1));
     let over_encoded = encode_indented_read_brackets(&over_by_one, Some(false));
-    assert!(!over_encoded.indented);
-    assert_eq!(over_encoded.body, over_by_one);
+    assert!(over_encoded.indented);
+    assert!(over_encoded.note.contains("[Indentation:"));
+    assert_eq!(
+        over_encoded.body,
+        format!("[\u{00B7}{MAX_INDENT_BRACKET_CHARS}][\u{00B7}1]over_one")
+    );
+    assert_eq!(normalize_for_raster(&over_encoded.body), over_encoded.body);
     assert_eq!(
         decode_indented_read_brackets(&over_encoded.body, false),
         over_by_one
@@ -1045,8 +1055,17 @@ fn indented_read_brackets_enforce_symmetric_limit_for_lossless_roundtrip_and_dec
 
     let way_over = format!("10:{}deep_numbered", " ".repeat(10_000));
     let way_over_encoded = encode_indented_read_brackets(&way_over, Some(true));
-    assert!(!way_over_encoded.indented);
-    assert_eq!(way_over_encoded.body, way_over);
+    assert!(way_over_encoded.indented);
+    assert_eq!(
+        way_over_encoded.body,
+        format!(
+            "10:[\u{00B7}{MAX_INDENT_BRACKET_CHARS}][\u{00B7}{MAX_INDENT_BRACKET_CHARS}][\u{00B7}1808]deep_numbered"
+        )
+    );
+    assert_eq!(
+        normalize_for_raster(&way_over_encoded.body),
+        way_over_encoded.body
+    );
     assert_eq!(
         decode_indented_read_brackets(&way_over_encoded.body, true),
         way_over
@@ -1054,14 +1073,101 @@ fn indented_read_brackets_enforce_symmetric_limit_for_lossless_roundtrip_and_dec
 
     let mixed_over = format!("{}{}mixed_over", "\t".repeat(half), " ".repeat(half + 1));
     let mixed_over_encoded = encode_indented_read_brackets(&mixed_over, Some(false));
-    assert!(!mixed_over_encoded.indented);
-    assert_eq!(mixed_over_encoded.body, mixed_over);
+    assert!(mixed_over_encoded.indented);
+    assert_eq!(
+        mixed_over_encoded.body,
+        format!("[\u{00BB}{half}\u{00B7}{half}][\u{00B7}1]mixed_over")
+    );
+    assert_eq!(
+        normalize_for_raster(&mixed_over_encoded.body),
+        mixed_over_encoded.body
+    );
     assert_eq!(
         decode_indented_read_brackets(&mixed_over_encoded.body, false),
         mixed_over
     );
 
-    // Literal count-bracket text respects the exact same ceiling for `[0]` escaping symmetry.
+    // Alternating tabs/spaces and whitespace-only lines exceeding 4,096 chars encode into bounded
+    // chunks, survive raster normalization intact, and round-trip losslessly.
+    let alternating_deep = format!("{}alt_deep", " \t".repeat(2_500));
+    let alt_encoded = encode_indented_read_brackets(&alternating_deep, Some(false));
+    assert!(alt_encoded.indented);
+    assert!(!alt_encoded.body.starts_with([' ', '\t']));
+    assert_eq!(normalize_for_raster(&alt_encoded.body), alt_encoded.body);
+    assert_eq!(
+        decode_indented_read_brackets(&alt_encoded.body, false),
+        alternating_deep
+    );
+
+    let ws_only_deep = format!("top\n{}\nbottom", " ".repeat(5_000));
+    let ws_only_encoded = encode_indented_read_brackets(&ws_only_deep, Some(false));
+    assert!(ws_only_encoded.indented);
+    assert_eq!(
+        ws_only_encoded.body,
+        format!("top\n[\u{00B7}{MAX_INDENT_BRACKET_CHARS}][\u{00B7}904]\nbottom")
+    );
+    assert!(
+        normalize_for_raster(&ws_only_encoded.body).contains(&format!(
+            "[\u{00B7}{MAX_INDENT_BRACKET_CHARS}][\u{00B7}904]"
+        ))
+    );
+    assert_eq!(
+        decode_indented_read_brackets(&ws_only_encoded.body, false),
+        ws_only_deep
+    );
+
+    // Indented lines (both within and above 4,096) whose own content opens with a count bracket or
+    // `[0]` terminate their indentation chunks with `[0]` for unambiguous lossless round-trips.
+    let indented_with_literal_bracket = "    [\u{00B7}2]literal";
+    let ind_lit_encoded = encode_indented_read_brackets(indented_with_literal_bracket, Some(false));
+    assert_eq!(ind_lit_encoded.body, "[\u{00B7}4][0][\u{00B7}2]literal");
+    assert_eq!(
+        decode_indented_read_brackets(&ind_lit_encoded.body, false),
+        indented_with_literal_bracket
+    );
+
+    let indented_with_zero_escape = "    [0]literal";
+    let ind_zero_encoded = encode_indented_read_brackets(indented_with_zero_escape, Some(false));
+    assert_eq!(ind_zero_encoded.body, "[\u{00B7}4][0][0]literal");
+    assert_eq!(
+        decode_indented_read_brackets(&ind_zero_encoded.body, false),
+        indented_with_zero_escape
+    );
+
+    let deep_with_literal_bracket = format!(
+        "1:{}[\u{00B7}2]deep_literal",
+        " ".repeat(MAX_INDENT_BRACKET_CHARS + 1)
+    );
+    let deep_lit_encoded = encode_indented_read_brackets(&deep_with_literal_bracket, Some(true));
+    assert_eq!(
+        deep_lit_encoded.body,
+        format!("1:[\u{00B7}{MAX_INDENT_BRACKET_CHARS}][\u{00B7}1][0][\u{00B7}2]deep_literal")
+    );
+    assert_eq!(
+        decode_indented_read_brackets(&deep_lit_encoded.body, true),
+        deep_with_literal_bracket
+    );
+
+    let deep_with_oversized_literal = format!(
+        "{}[\u{00B7}{}]oversized_literal",
+        " ".repeat(MAX_INDENT_BRACKET_CHARS + 1),
+        MAX_INDENT_BRACKET_CHARS + 1
+    );
+    let deep_over_lit_encoded =
+        encode_indented_read_brackets(&deep_with_oversized_literal, Some(false));
+    assert_eq!(
+        deep_over_lit_encoded.body,
+        format!(
+            "[\u{00B7}{MAX_INDENT_BRACKET_CHARS}][\u{00B7}1][\u{00B7}{}]oversized_literal",
+            MAX_INDENT_BRACKET_CHARS + 1
+        )
+    );
+    assert_eq!(
+        decode_indented_read_brackets(&deep_over_lit_encoded.body, false),
+        deep_with_oversized_literal
+    );
+
+    // Literal count-bracket text respects the exact per-bracket ceiling for `[0]` escaping.
     let literal_at_cap = format!("[\u{00B7}{MAX_INDENT_BRACKET_CHARS}]literal_at_cap");
     let lit_cap_encoded = encode_indented_read_brackets(&literal_at_cap, Some(false));
     assert_eq!(lit_cap_encoded.body, format!("[0]{literal_at_cap}"));
@@ -1097,4 +1203,198 @@ fn indented_read_brackets_enforce_symmetric_limit_for_lossless_roundtrip_and_dec
         decode_indented_read_brackets("[\u{00B7}999999999]bomb", false),
         "[\u{00B7}999999999]bomb"
     );
+    assert_eq!(
+        decode_indented_read_brackets(
+            &format!("[\u{00B7}4][\u{00B7}{}]tail", MAX_INDENT_BRACKET_CHARS + 1),
+            false
+        ),
+        format!("    [\u{00B7}{}]tail", MAX_INDENT_BRACKET_CHARS + 1)
+    );
+}
+
+#[test]
+fn inline_read_imaging_renders_deep_indentation_as_bounded_bracket_chunks_without_trimming() {
+    let font = BitmapFont::builtin();
+    let redactor = SnapRedactor::default_strict().unwrap();
+
+    let deep_spaces = " ".repeat(MAX_INDENT_BRACKET_CHARS + 4);
+    let mut read_lines = Vec::with_capacity(62);
+    read_lines.push("[src/deep.rs#BEEF]".to_owned());
+    read_lines.push(format!("1:{deep_spaces}let deep_marker = 42;"));
+    for line_no in 2..=60 {
+        read_lines.push(format!(
+            "{line_no}:let stable_padding_row_{line_no} = \"deterministic_payload_text\";"
+        ));
+    }
+    let read_body = read_lines.join("\n");
+
+    let messages = vec![
+        make_user_message(1, "inspect deeply indented file"),
+        make_tool_result_message(
+            2,
+            701,
+            "read",
+            ToolOutput {
+                content_blocks: vec![ContentBlock::Text {
+                    text: read_body.clone(),
+                }],
+                details_json: json!({ "rowPrefixes": true }),
+                is_error: false,
+                artifacts: Vec::new(),
+            },
+        ),
+    ];
+
+    let cfg = InlineImagingConfig {
+        image_read_results: true,
+        min_tool_result_tokens: 1_000,
+        frame_token_estimate: 500,
+        raster: SnapRasterConfig {
+            frame_size: 768,
+            cell_width: 8,
+            cell_height: 16,
+            ..SnapRasterConfig::default()
+        },
+        ..InlineImagingConfig::default()
+    };
+    let transform = InlineImageTransform::new(cfg.clone(), font.clone(), redactor.clone()).unwrap();
+    let out = transform.transform(&[], &messages).unwrap();
+
+    assert!(out.changed);
+    assert_eq!(out.swapped_tool_results.len(), 1);
+    assert_ne!(out.rendered_frames.len(), 0);
+
+    let ContentBlock::ToolResult(result_block) = &out.messages[1].content[0] else {
+        panic!("expected ToolResult block");
+    };
+    let ToolOutcome::Completed { output: rebuilt } = &result_block.outcome else {
+        panic!("expected Completed outcome");
+    };
+    let ContentBlock::Text { text: note_text } = &rebuilt.content_blocks[0] else {
+        panic!("expected Text note block");
+    };
+    assert!(note_text.contains("[src/deep.rs#BEEF]"));
+    assert!(note_text.contains("[Indentation:"));
+
+    // Rendered frame pixels must match the exact bounded-chunk bracket body and differ from a
+    // literal-whitespace body whose >4,096 spaces would be collapsed by raster normalization.
+    let expected_chunked_body = format!(
+        "1:[\u{00B7}{MAX_INDENT_BRACKET_CHARS}][\u{00B7}4]let deep_marker = 42;\n{}",
+        read_lines[2..].join("\n")
+    );
+    let collapsed_literal_body = format!(
+        "1:{deep_spaces}let deep_marker = 42;\n{}",
+        read_lines[2..].join("\n")
+    );
+    let expected_frames =
+        render_text_frames(&expected_chunked_body, &cfg.raster, &font, &redactor).unwrap();
+    let collapsed_frames =
+        render_text_frames(&collapsed_literal_body, &cfg.raster, &font, &redactor).unwrap();
+
+    assert_eq!(out.rendered_frames.len(), expected_frames.len());
+    assert_eq!(
+        decode_png_rgb(&out.rendered_frames[0].png_bytes).unwrap(),
+        decode_png_rgb(&expected_frames[0].png_bytes).unwrap()
+    );
+    assert_ne!(
+        decode_png_rgb(&out.rendered_frames[0].png_bytes).unwrap(),
+        decode_png_rgb(&collapsed_frames[0].png_bytes).unwrap()
+    );
+}
+
+#[test]
+fn decode_indented_read_brackets_enforces_cumulative_anti_amplification_ceiling_atomically() {
+    assert_eq!(MAX_TOTAL_DECODED_INDENT_CHARS, 1_048_576);
+    let max_full_chunks = MAX_TOTAL_DECODED_INDENT_CHARS / MAX_INDENT_BRACKET_CHARS;
+    assert_eq!(max_full_chunks, 256);
+
+    // Exact cumulative ceiling (256 * 4,096 = 1,048,576 spaces) encodes and decodes losslessly.
+    let exact_cap_input = format!("{}exact_cap", " ".repeat(MAX_TOTAL_DECODED_INDENT_CHARS));
+    let exact_cap_encoded = encode_indented_read_brackets(&exact_cap_input, Some(false));
+    assert_eq!(
+        exact_cap_encoded.body,
+        format!(
+            "{}exact_cap",
+            format!("[\u{00B7}{MAX_INDENT_BRACKET_CHARS}]").repeat(max_full_chunks)
+        )
+    );
+    assert_eq!(
+        decode_indented_read_brackets(&exact_cap_encoded.body, false),
+        exact_cap_input
+    );
+
+    // Single-line consecutive-chunk amplification bomb (100,000 * 4,096 = ~410 MB potential
+    // expansion from ~800 KB input) fails closed atomically with zero expanded whitespace.
+    let single_line_bomb = format!(
+        "{}bomb",
+        format!("[\u{00B7}{MAX_INDENT_BRACKET_CHARS}]").repeat(100_000)
+    );
+    let decoded_single_bomb = decode_indented_read_brackets(&single_line_bomb, false);
+    assert_eq!(decoded_single_bomb, single_line_bomb);
+
+    // Over-budget single line carrying a trailing `[0]` terminator stays completely literal
+    // (never half-decoded and never stripping `[0]`), both unnumbered and numbered.
+    let over_with_zero = format!(
+        "{}[0][\u{00B7}2]literal",
+        format!("[\u{00B7}{MAX_INDENT_BRACKET_CHARS}]").repeat(max_full_chunks + 1)
+    );
+    assert_eq!(
+        decode_indented_read_brackets(&over_with_zero, false),
+        over_with_zero
+    );
+    let numbered_over_with_zero = format!("7:{over_with_zero}");
+    assert_eq!(
+        decode_indented_read_brackets(&numbered_over_with_zero, true),
+        numbered_over_with_zero
+    );
+
+    // Partial remaining budget: line 1 consumes 255 * 4,096 (leaving 4,096); line 2 requests
+    // 4,097 + `[0]` and must fail closed atomically without partial decoding; line 3 fits within
+    // the remaining 4,096 and decodes cleanly; line 4 (`[0]` escape, 0 indent) still unescapes.
+    let partial_doc = [
+        format!(
+            "{}line1",
+            format!("[\u{00B7}{MAX_INDENT_BRACKET_CHARS}]").repeat(max_full_chunks - 1)
+        ),
+        format!("[\u{00B7}{MAX_INDENT_BRACKET_CHARS}][\u{00B7}1][0][\u{00B7}2]line2"),
+        "[\u{00B7}4]line3".to_owned(),
+        "[0][\u{00B7}4]line4".to_owned(),
+    ]
+    .join("\n");
+    let decoded_partial = decode_indented_read_brackets(&partial_doc, false);
+    let partial_lines: Vec<&str> = decoded_partial.split('\n').collect();
+    assert_eq!(partial_lines.len(), 4);
+    assert_eq!(
+        partial_lines[0],
+        format!(
+            "{}line1",
+            " ".repeat((max_full_chunks - 1) * MAX_INDENT_BRACKET_CHARS)
+        )
+    );
+    assert_eq!(
+        partial_lines[1],
+        format!("[\u{00B7}{MAX_INDENT_BRACKET_CHARS}][\u{00B7}1][0][\u{00B7}2]line2")
+    );
+    assert_eq!(partial_lines[2], "    line3");
+    assert_eq!(partial_lines[3], "[\u{00B7}4]line4");
+
+    // Multi-line amplification bomb (10,000 lines * 4,096 = ~41 MB potential expansion from
+    // ~120 KB input): first 256 lines decode to exact cumulative cap, remaining 9,744 lines fail
+    // closed atomically and stay literal.
+    let total_bomb_lines = 10_000usize;
+    let chunk_row = format!("[\u{00B7}{MAX_INDENT_BRACKET_CHARS}]row");
+    let multi_line_bomb = vec![chunk_row.as_str(); total_bomb_lines].join("\n");
+    let decoded_multi = decode_indented_read_brackets(&multi_line_bomb, false);
+    assert!(decoded_multi.len() <= multi_line_bomb.len() + MAX_TOTAL_DECODED_INDENT_CHARS);
+
+    let decoded_rows: Vec<&str> = decoded_multi.split('\n').collect();
+    assert_eq!(decoded_rows.len(), total_bomb_lines);
+    let expected_expanded_row = format!("{}row", " ".repeat(MAX_INDENT_BRACKET_CHARS));
+    for (idx, row) in decoded_rows.iter().enumerate() {
+        if idx < max_full_chunks {
+            assert_eq!(*row, expected_expanded_row);
+        } else {
+            assert_eq!(*row, chunk_row);
+        }
+    }
 }

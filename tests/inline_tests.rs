@@ -10,8 +10,8 @@ use oms_sdk::FixedClock;
 use oms_snapcompact::{
     SnapRedactor, SnapRedactorConfig, SnapcompactError,
     inline::{
-        InlineImageTransform, InlineImagingConfig, SavingsEntry, SavingsJournal,
-        SavingsJournalConfig, SavingsRecordContext, SystemPromptImagingMode,
+        InlineImageTransform, InlineImagingConfig, MAX_INDENT_BRACKET_CHARS, SavingsEntry,
+        SavingsJournal, SavingsJournalConfig, SavingsRecordContext, SystemPromptImagingMode,
         decode_indented_read_brackets, encode_indented_read_brackets,
     },
     raster::{BitmapFont, SnapRasterConfig, decode_png_rgb, render_snapcompact_png},
@@ -708,4 +708,393 @@ fn savings_journal_preserves_history_on_oversized_entry_and_rejects_control_only
         SavingsJournal::open(bad_path, cfg),
         Err(SnapcompactError::JournalCorrupted { .. })
     ));
+}
+
+#[test]
+fn inline_transform_preserves_artifact_and_redacted_blocks_with_smolscan_placeholders_and_accounting()
+ {
+    let font = BitmapFont::builtin();
+    let secret = "INLINE_META_SECRET_4488";
+    let redactor = SnapRedactor::with_literals(&[secret]).unwrap();
+    let passthrough = SnapRedactor::new(&SnapRedactorConfig {
+        literal_rules: Vec::new(),
+        enable_builtin_detectors: false,
+        ..SnapRedactorConfig::default()
+    })
+    .unwrap();
+
+    let lead_text = "searchable build diagnostics line with stable tokens ".repeat(64);
+    let tail_text = "trailing diagnostic summary line with verification markers ".repeat(14);
+    let labeled_artifact = ContentBlock::ArtifactRef {
+        blob_ref: BlobRef::from_sha256_digest(&ContentDigest::sha256_of(b"artifact-json-payload")),
+        media_type: "application/json".to_owned(),
+        label: Some(format!("report-{secret}.json")),
+    };
+    let unlabeled_artifact = ContentBlock::ArtifactRef {
+        blob_ref: BlobRef::from_sha256_digest(&ContentDigest::sha256_of(b"artifact-pdf-payload")),
+        media_type: "application/pdf".to_owned(),
+        label: None,
+    };
+    let redacted_block = ContentBlock::Redacted {
+        reason: "credential_scrubbed".to_owned(),
+        digest: Some(ContentDigest::sha256_of(b"redacted-span")),
+    };
+    let source_image = ContentBlock::ImageRef {
+        blob_ref: BlobRef::from_sha256_digest(&ContentDigest::sha256_of(b"source-screenshot")),
+        media_type: "image/png".to_owned(),
+    };
+
+    let mixed_output = ToolOutput {
+        content_blocks: vec![
+            ContentBlock::Text {
+                text: lead_text.clone(),
+            },
+            labeled_artifact.clone(),
+            unlabeled_artifact.clone(),
+            redacted_block.clone(),
+            source_image.clone(),
+            ContentBlock::Text {
+                text: tail_text.clone(),
+            },
+        ],
+        details_json: json!({}),
+        is_error: false,
+        artifacts: Vec::new(),
+    };
+
+    let messages = vec![
+        make_user_message(1, "inspect mixed tool output"),
+        make_tool_result_message(2, 601, "grep", mixed_output),
+    ];
+    let snapshot_before = messages.clone();
+
+    let cfg = InlineImagingConfig {
+        min_tool_result_tokens: 1_000,
+        frame_token_estimate: 500,
+        raster: SnapRasterConfig {
+            frame_size: 768,
+            cell_width: 8,
+            cell_height: 16,
+            ..SnapRasterConfig::default()
+        },
+        ..InlineImagingConfig::default()
+    };
+    let transform = InlineImageTransform::new(cfg.clone(), font.clone(), redactor.clone()).unwrap();
+    let out = transform.transform(&[], &messages).unwrap();
+
+    assert_eq!(messages, snapshot_before);
+    assert!(out.changed);
+    assert_eq!(out.swapped_tool_results.len(), 1);
+    assert_eq!(out.swapped_tool_results[0].text_tokens, 1_055);
+    assert_eq!(out.swapped_tool_results[0].estimated_saved_tokens, 555);
+    assert_eq!(out.rendered_frames.len(), 1);
+    assert!(out.rendered_frames[0].redaction_applied);
+
+    // Rendered PNG must match the exact smolscan placeholders (with secrets redacted) and differ
+    // from text-only rendering.
+    let expected_frame_text = [
+        lead_text.as_str(),
+        "[artifact: report-[REDACTED].json (application/json)]",
+        "[artifact: application/pdf]",
+        "[redacted: credential_scrubbed]",
+        "[Source image 1 was attached here in the original tool result.]",
+        tail_text.as_str(),
+    ]
+    .join("\n");
+    let expected_frame =
+        render_snapcompact_png(&expected_frame_text, &cfg.raster, &font, &passthrough).unwrap();
+    let text_only_frame = render_snapcompact_png(
+        &format!("{lead_text}\n{tail_text}"),
+        &cfg.raster,
+        &font,
+        &passthrough,
+    )
+    .unwrap();
+    assert_eq!(
+        decode_png_rgb(&out.rendered_frames[0].png_bytes).unwrap(),
+        decode_png_rgb(&expected_frame.png_bytes).unwrap()
+    );
+    assert_ne!(
+        decode_png_rgb(&out.rendered_frames[0].png_bytes).unwrap(),
+        decode_png_rgb(&text_only_frame.png_bytes).unwrap()
+    );
+
+    // Rebuilt ToolOutput must preserve ArtifactRef, Redacted, and original ImageRef verbatim in
+    // their original relative order after the note and rendered frame(s).
+    let ContentBlock::ToolResult(result_block) = &out.messages[1].content[0] else {
+        panic!("expected ToolResult block");
+    };
+    let ToolOutcome::Completed { output: rebuilt } = &result_block.outcome else {
+        panic!("expected Completed outcome");
+    };
+    assert!(matches!(
+        rebuilt.content_blocks[0],
+        ContentBlock::Text { .. }
+    ));
+    assert!(matches!(
+        rebuilt.content_blocks[1],
+        ContentBlock::ImageRef { .. }
+    ));
+    let tail_blocks = &rebuilt.content_blocks[2..];
+    assert_eq!(tail_blocks.len(), 5);
+    assert_eq!(tail_blocks[0], labeled_artifact);
+    assert_eq!(tail_blocks[1], unlabeled_artifact);
+    assert_eq!(tail_blocks[2], redacted_block);
+    assert!(matches!(tail_blocks[3], ContentBlock::Text { .. }));
+    assert_eq!(tail_blocks[4], source_image);
+
+    // A tool result whose bulk is only a verbatim-preserved Redacted block (and tiny Text) must
+    // NOT be swapped because preserving Redacted verbatim leaves no compactable text savings.
+    let redacted_only_messages = vec![
+        make_user_message(1, "check redacted-only output"),
+        make_tool_result_message(
+            2,
+            602,
+            "grep",
+            ToolOutput {
+                content_blocks: vec![
+                    ContentBlock::Text {
+                        text: "short note".to_owned(),
+                    },
+                    ContentBlock::Redacted {
+                        reason: "x".repeat(6_000),
+                        digest: None,
+                    },
+                ],
+                details_json: json!({}),
+                is_error: false,
+                artifacts: Vec::new(),
+            },
+        ),
+    ];
+    let redacted_only_out = transform.transform(&[], &redacted_only_messages).unwrap();
+    assert!(!redacted_only_out.changed);
+    assert_eq!(redacted_only_out.swapped_tool_results.len(), 0);
+
+    // Zero-Text multi-block output (400 Redacted + ArtifactRef blocks whose synthetic `\n` join
+    // separators would otherwise leak ~100 tokens) must NOT swap even under low thresholds.
+    let low_threshold_transform = InlineImageTransform::new(
+        InlineImagingConfig {
+            min_tool_result_tokens: 100,
+            frame_token_estimate: 50,
+            ..cfg.clone()
+        },
+        font.clone(),
+        redactor.clone(),
+    )
+    .unwrap();
+    let mut zero_text_blocks: Vec<ContentBlock> = (0..400)
+        .map(|_| ContentBlock::Redacted {
+            reason: "r".to_owned(),
+            digest: None,
+        })
+        .collect();
+    zero_text_blocks.push(labeled_artifact.clone());
+    let zero_text_messages = vec![
+        make_user_message(1, "check zero-text multi-block output"),
+        make_tool_result_message(
+            2,
+            605,
+            "grep",
+            ToolOutput {
+                content_blocks: zero_text_blocks,
+                details_json: json!({}),
+                is_error: false,
+                artifacts: Vec::new(),
+            },
+        ),
+    ];
+    let zero_text_out = low_threshold_transform
+        .transform(&[], &zero_text_messages)
+        .unwrap();
+    assert!(!zero_text_out.changed);
+    assert_eq!(zero_text_out.swapped_tool_results.len(), 0);
+
+    // Sub-threshold Text (3,996 chars = 999 tokens < 1,000) paired with ArtifactRef blocks must
+    // NOT cross the min_tool_result_tokens threshold due to placeholder/separator drift.
+    let sub_threshold_messages = vec![
+        make_user_message(1, "check sub-threshold text plus artifacts"),
+        make_tool_result_message(
+            2,
+            606,
+            "grep",
+            ToolOutput {
+                content_blocks: vec![
+                    ContentBlock::Text {
+                        text: "a".repeat(3_996),
+                    },
+                    labeled_artifact.clone(),
+                    unlabeled_artifact.clone(),
+                    labeled_artifact,
+                    unlabeled_artifact,
+                ],
+                details_json: json!({}),
+                is_error: false,
+                artifacts: Vec::new(),
+            },
+        ),
+    ];
+    let sub_threshold_out = transform.transform(&[], &sub_threshold_messages).unwrap();
+    assert!(!sub_threshold_out.changed);
+    assert_eq!(sub_threshold_out.swapped_tool_results.len(), 0);
+
+    // Artifact/redaction placeholders must also count toward the untruncated frame cap: text that
+    // fits in 1 frame alone swaps cleanly, while the exact same text plus artifact/redaction
+    // placeholders that push it past 1 frame refuses silent truncation and stays plain text.
+    let tight_cfg = InlineImagingConfig {
+        min_tool_result_tokens: 450,
+        frame_token_estimate: 100,
+        raster: SnapRasterConfig {
+            frame_size: 512,
+            cell_width: 8,
+            cell_height: 16,
+            max_frames: 1,
+            ..SnapRasterConfig::default()
+        },
+        ..InlineImagingConfig::default()
+    };
+    let tight_transform = InlineImageTransform::new(tight_cfg, font, redactor).unwrap();
+    // 512px / 8x16 = 64 * 32 = 2,048 cells/frame; 335 * 6 = 2,010 chars fits in 1 frame alone
+    // (2,009 after trimming trailing space), whereas adding the artifact + redaction placeholders
+    // pushes total rendered cells above 2,048.
+    let boundary_text = "token ".repeat(335);
+    let text_alone_messages = vec![
+        make_user_message(1, "tight budget text alone"),
+        make_tool_result_message(2, 603, "grep", ToolOutput::text(boundary_text.clone())),
+    ];
+    let text_alone_out = tight_transform
+        .transform(&[], &text_alone_messages)
+        .unwrap();
+    assert!(text_alone_out.changed);
+    assert_eq!(text_alone_out.swapped_tool_results.len(), 1);
+    assert_eq!(text_alone_out.rendered_frames.len(), 1);
+
+    let overflow_messages = vec![
+        make_user_message(1, "tight budget with metadata blocks"),
+        make_tool_result_message(
+            2,
+            604,
+            "grep",
+            ToolOutput {
+                content_blocks: vec![
+                    ContentBlock::Text {
+                        text: boundary_text,
+                    },
+                    ContentBlock::ArtifactRef {
+                        blob_ref: BlobRef::from_sha256_digest(&ContentDigest::sha256_of(b"art")),
+                        media_type: "application/json".to_owned(),
+                        label: Some("detailed-execution-trace-report.json".to_owned()),
+                    },
+                    ContentBlock::Redacted {
+                        reason: "secret_credentials_scrubbed".to_owned(),
+                        digest: None,
+                    },
+                ],
+                details_json: json!({}),
+                is_error: false,
+                artifacts: Vec::new(),
+            },
+        ),
+    ];
+    let overflow_out = tight_transform.transform(&[], &overflow_messages).unwrap();
+    assert!(!overflow_out.changed);
+    assert_eq!(overflow_out.swapped_tool_results.len(), 0);
+}
+
+#[test]
+fn indented_read_brackets_enforce_symmetric_limit_for_lossless_roundtrip_and_decode_bounds() {
+    assert_eq!(MAX_INDENT_BRACKET_CHARS, 4_096);
+
+    // Exact ceiling (4,096 spaces and 2,048 tabs + 2,048 spaces) encodes into a bracket and
+    // decodes back losslessly.
+    let exact_spaces = format!("{}exact_limit", " ".repeat(MAX_INDENT_BRACKET_CHARS));
+    let exact_encoded = encode_indented_read_brackets(&exact_spaces, Some(false));
+    assert!(exact_encoded.indented);
+    assert_eq!(
+        exact_encoded.body,
+        format!("[\u{00B7}{MAX_INDENT_BRACKET_CHARS}]exact_limit")
+    );
+    assert_eq!(
+        decode_indented_read_brackets(&exact_encoded.body, false),
+        exact_spaces
+    );
+
+    let half = MAX_INDENT_BRACKET_CHARS / 2;
+    let exact_mixed = format!("{}{}mixed_limit", "\t".repeat(half), " ".repeat(half));
+    let exact_mixed_encoded = encode_indented_read_brackets(&exact_mixed, Some(false));
+    assert!(exact_mixed_encoded.indented);
+    assert_eq!(
+        exact_mixed_encoded.body,
+        format!("[\u{00BB}{half}\u{00B7}{half}]mixed_limit")
+    );
+    assert_eq!(
+        decode_indented_read_brackets(&exact_mixed_encoded.body, false),
+        exact_mixed
+    );
+
+    // Above the symmetric ceiling (4,097 spaces, 10,000 spaces, and 2,048 tabs + 2,049 spaces),
+    // encoding leaves leading whitespace literal so decode round-trips losslessly with zero drift.
+    let over_by_one = format!("{}over_one", " ".repeat(MAX_INDENT_BRACKET_CHARS + 1));
+    let over_encoded = encode_indented_read_brackets(&over_by_one, Some(false));
+    assert!(!over_encoded.indented);
+    assert_eq!(over_encoded.body, over_by_one);
+    assert_eq!(
+        decode_indented_read_brackets(&over_encoded.body, false),
+        over_by_one
+    );
+
+    let way_over = format!("10:{}deep_numbered", " ".repeat(10_000));
+    let way_over_encoded = encode_indented_read_brackets(&way_over, Some(true));
+    assert!(!way_over_encoded.indented);
+    assert_eq!(way_over_encoded.body, way_over);
+    assert_eq!(
+        decode_indented_read_brackets(&way_over_encoded.body, true),
+        way_over
+    );
+
+    let mixed_over = format!("{}{}mixed_over", "\t".repeat(half), " ".repeat(half + 1));
+    let mixed_over_encoded = encode_indented_read_brackets(&mixed_over, Some(false));
+    assert!(!mixed_over_encoded.indented);
+    assert_eq!(mixed_over_encoded.body, mixed_over);
+    assert_eq!(
+        decode_indented_read_brackets(&mixed_over_encoded.body, false),
+        mixed_over
+    );
+
+    // Literal count-bracket text respects the exact same ceiling for `[0]` escaping symmetry.
+    let literal_at_cap = format!("[\u{00B7}{MAX_INDENT_BRACKET_CHARS}]literal_at_cap");
+    let lit_cap_encoded = encode_indented_read_brackets(&literal_at_cap, Some(false));
+    assert_eq!(lit_cap_encoded.body, format!("[0]{literal_at_cap}"));
+    assert_eq!(
+        decode_indented_read_brackets(&lit_cap_encoded.body, false),
+        literal_at_cap
+    );
+
+    let literal_over_cap = format!("[\u{00B7}{}]literal_over_cap", MAX_INDENT_BRACKET_CHARS + 1);
+    let lit_over_encoded = encode_indented_read_brackets(&literal_over_cap, Some(false));
+    assert_eq!(lit_over_encoded.body, literal_over_cap);
+    assert_eq!(
+        decode_indented_read_brackets(&lit_over_encoded.body, false),
+        literal_over_cap
+    );
+
+    let literal_multi_over = format!("[\u{00BB}{half}\u{00B7}{}]multi_over", half + 1);
+    let lit_multi_encoded = encode_indented_read_brackets(&literal_multi_over, Some(false));
+    assert_eq!(lit_multi_encoded.body, literal_multi_over);
+    assert_eq!(
+        decode_indented_read_brackets(&lit_multi_encoded.body, false),
+        literal_multi_over
+    );
+
+    // Direct decoder rejects oversized single runs and oversized multi-run totals without expanding.
+    let multi_run_bomb =
+        format!("[\u{00B7}{MAX_INDENT_BRACKET_CHARS}\u{00BB}{MAX_INDENT_BRACKET_CHARS}]bomb");
+    assert_eq!(
+        decode_indented_read_brackets(&multi_run_bomb, false),
+        multi_run_bomb
+    );
+    assert_eq!(
+        decode_indented_read_brackets("[\u{00B7}999999999]bomb", false),
+        "[\u{00B7}999999999]bomb"
+    );
 }

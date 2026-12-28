@@ -405,7 +405,7 @@ fn prepare_single_frame_text(
     redactor: &SnapRedactor,
 ) -> Result<(String, bool), SnapcompactError> {
     let (normalized, redacted) = redact_and_normalize(text, config, redactor)?;
-    let mut prepared = if config.normalize_input && grid.doc_columns {
+    let mut prepared = if grid.doc_columns {
         paginate_doc_pages(&normalized, grid.doc_col_w, grid.rows, config.wide_cells, 1)
             .into_iter()
             .next()

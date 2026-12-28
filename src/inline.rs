@@ -7,8 +7,8 @@ mod transform;
 
 pub use self::{
     brackets::{
-        EncodedReadBrackets, TOOL_RESULT_FRAME_NOTE, decode_indented_read_brackets,
-        encode_indented_read_brackets,
+        EncodedReadBrackets, MAX_INDENT_BRACKET_CHARS, TOOL_RESULT_FRAME_NOTE,
+        decode_indented_read_brackets, encode_indented_read_brackets,
     },
     journal::{
         DEFAULT_MAX_JOURNAL_BYTES, DEFAULT_MAX_JOURNAL_ENTRIES, MAX_JOURNAL_BYTES_LIMIT,

@@ -463,3 +463,75 @@ fn decode_png_rgb_enforces_input_ceiling_and_ancillary_chunk_memory_limits() {
         })
     ));
 }
+
+#[test]
+fn two_column_single_frame_wraps_text_when_normalize_input_is_disabled() {
+    let font = BitmapFont::builtin();
+    let redactor = SnapRedactor::default_strict().unwrap();
+
+    // 256px / 8x16 -> 32 cols, gutter = 3, doc_col_w = 14, rows = 16 (capacity = 448 cells).
+    let cfg = SnapRasterConfig {
+        frame_size: 256,
+        normalize_input: false,
+        ..SnapRasterConfig::for_preset(SnapShapePreset::Doc8x16Bw)
+    };
+
+    // Prose with no newlines and far longer than one 14-cell column must wrap instead of dropping
+    // every character after column 14, matching the multi-frame path bit-for-bit.
+    let prose = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega";
+    let single = render_snapcompact_png(prose, &cfg, &font, &redactor).unwrap();
+    let multi = render_text_frames(prose, &cfg, &font, &redactor).unwrap();
+    assert_eq!(multi.len(), 1);
+    assert_eq!(single.cols, 14);
+    assert_eq!(single.png_bytes, multi[0].png_bytes);
+    assert_eq!(single.chars_rendered, multi[0].chars_rendered);
+    assert!(single.chars_rendered > single.cols * 6);
+    assert!(single.height > MIN_FRAME_HEIGHT);
+
+    // Continuous 300-character token (exceeds 14 * 16 = 224 cells in the left column) must wrap
+    // across all rows of column 1 and continue into column 2 with zero characters dropped.
+    let continuous = "A".repeat(300);
+    let wrapped = render_snapcompact_png(&continuous, &cfg, &font, &redactor).unwrap();
+    let wrapped_multi = render_text_frames(&continuous, &cfg, &font, &redactor).unwrap();
+    assert_eq!(wrapped_multi.len(), 1);
+    assert_eq!(wrapped.chars_rendered, 300);
+    assert_eq!(wrapped.png_bytes, wrapped_multi[0].png_bytes);
+    assert_eq!(wrapped.height, 256);
+
+    let decoded = decode_png_rgb(&wrapped.png_bytes).unwrap();
+    let left_col_has_ink = (0..decoded.height)
+        .any(|row| (0..14 * 8).any(|col| decoded.pixel_rgb(col, row) == Some([0, 0, 0])));
+    let gutter_all_white = (0..decoded.height).all(|row| {
+        (14 * 8..17 * 8).all(|col| decoded.pixel_rgb(col, row) == Some([255, 255, 255]))
+    });
+    let right_col_has_ink = (0..decoded.height)
+        .any(|row| (17 * 8..31 * 8).any(|col| decoded.pixel_rgb(col, row) == Some([0, 0, 0])));
+    assert!(left_col_has_ink);
+    assert!(gutter_all_white);
+    assert!(right_col_has_ink);
+
+    // Wide CJK glyphs with normalize_input disabled must also wrap without dropping cells.
+    let cjk = "\u{6F22}".repeat(30);
+    let cjk_single = render_snapcompact_png(&cjk, &cfg, &font, &redactor).unwrap();
+    let cjk_multi = render_text_frames(&cjk, &cfg, &font, &redactor).unwrap();
+    assert_eq!(cjk_multi.len(), 1);
+    assert_eq!(cjk_single.chars_rendered, 30);
+    assert_eq!(cjk_single.png_bytes, cjk_multi[0].png_bytes);
+
+    // Planned single-frame slices share the same wrapping behavior.
+    let planned = render_plan_frames(
+        &[SnapFramePlanSlice {
+            frame_index: 0,
+            text: continuous,
+            config: cfg,
+        }],
+        &font,
+        &redactor,
+        4,
+        DEFAULT_BYTE_BUDGET,
+    )
+    .unwrap();
+    assert_eq!(planned.len(), 1);
+    assert_eq!(planned[0].chars_rendered, 300);
+    assert_eq!(planned[0].png_bytes, wrapped.png_bytes);
+}

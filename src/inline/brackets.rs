@@ -17,6 +17,14 @@ const INDENT_BRACKET_LEGEND: &str = "[Indentation: frames do not print whitespac
 /// Elision marker emitted between non-contiguous line blocks in `read` output.
 const BRACKET_CONTEXT_ELLIPSIS: &str = "...";
 
+/// Symmetric ceiling on total leading whitespace characters encoded into or decoded from a single
+/// indentation count bracket (`CS-37`).
+///
+/// Lines whose leading whitespace exceeds this ceiling remain literal during encoding so
+/// [`encode_indented_read_brackets`] and [`decode_indented_read_brackets`] stay strictly bounded
+/// and losslessly symmetric for arbitrary inputs.
+pub const MAX_INDENT_BRACKET_CHARS: usize = 4_096;
+
 /// Output of [`encode_indented_read_brackets`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncodedReadBrackets {
@@ -34,6 +42,10 @@ pub struct EncodedReadBrackets {
 
 /// Encode leading indentation in a `read` tool result as count brackets (`[»T·S]` / `[0]`) and
 /// lift any canonical `[path#TAG]` snapshot header out to text.
+///
+/// Leading whitespace runs totaling at most [`MAX_INDENT_BRACKET_CHARS`] characters are encoded
+/// into a single count bracket; deeper leading whitespace stays literal so encoding and decoding
+/// enforce one symmetric ceiling (`CS-37`) and remain losslessly round-trippable.
 ///
 /// Pass `row_prefixes = Some(false)` for raw/unnumbered reads so leading `[path#TAG]` or `200:`
 /// lines are treated strictly as file content rather than read metadata.
@@ -67,7 +79,7 @@ pub fn encode_indented_read_brackets(
         body.push_str(prefix);
 
         let indent_bytes = leading_indent_bytes(after_prefix);
-        if indent_bytes > 0 {
+        if indent_bytes > 0 && indent_bytes <= MAX_INDENT_BRACKET_CHARS {
             if let Some((indent, remainder)) = after_prefix.split_at_checked(indent_bytes) {
                 body.push_str(&format_indent_bracket(indent));
                 body.push_str(remainder);
@@ -75,7 +87,7 @@ pub fn encode_indented_read_brackets(
             } else {
                 body.push_str(after_prefix);
             }
-        } else if needs_zero_bracket_escape(after_prefix) {
+        } else if indent_bytes == 0 && needs_zero_bracket_escape(after_prefix) {
             body.push_str("[0]");
             body.push_str(after_prefix);
             indented = true;
@@ -293,7 +305,8 @@ fn parse_leading_count_bracket(text: &str) -> Option<(String, &str)> {
         return None;
     }
 
-    let mut decoded = String::new();
+    let mut runs = Vec::new();
+    let mut total_chars: usize = 0;
     let mut chars = inner.chars().peekable();
     while let Some(marker) = chars.next() {
         let fill_char = match marker {
@@ -301,22 +314,34 @@ fn parse_leading_count_bracket(text: &str) -> Option<(String, &str)> {
             '\u{00B7}' => ' ',
             _ => return None,
         };
-        let mut digits = String::new();
+        let mut count: usize = 0;
+        let mut saw_digit = false;
         while let Some(&digit_ch) = chars.peek() {
             if digit_ch.is_ascii_digit() {
-                digits.push(digit_ch);
+                let digit = digit_ch.to_digit(10)?;
+                let digit_usize = usize::try_from(digit).ok()?;
+                count = count.checked_mul(10)?.checked_add(digit_usize)?;
+                if count > MAX_INDENT_BRACKET_CHARS {
+                    return None;
+                }
+                saw_digit = true;
                 chars.next();
             } else {
                 break;
             }
         }
-        if digits.is_empty() {
+        if !saw_digit || count == 0 {
             return None;
         }
-        let count = digits.parse::<usize>().ok()?;
-        if count == 0 || count > 4_096 {
+        total_chars = total_chars.checked_add(count)?;
+        if total_chars > MAX_INDENT_BRACKET_CHARS {
             return None;
         }
+        runs.push((fill_char, count));
+    }
+
+    let mut decoded = String::with_capacity(total_chars);
+    for (fill_char, count) in runs {
         for _ in 0..count {
             decoded.push(fill_char);
         }

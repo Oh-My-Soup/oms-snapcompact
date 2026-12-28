@@ -494,9 +494,9 @@ impl InlineImageTransform {
                 if is_read && !self.config.image_read_results {
                     continue;
                 }
-                let raw_text = extract_tool_output_text(output);
-                let text_tokens = estimate_text_tokens(&raw_text);
-                if text_tokens < self.config.min_tool_result_tokens {
+                let extracted = extract_tool_output_text(output);
+                let compactable_tokens = estimate_chars_tokens(extracted.compactable_chars);
+                if compactable_tokens < self.config.min_tool_result_tokens {
                     continue;
                 }
 
@@ -505,7 +505,7 @@ impl InlineImageTransform {
                         .details_json
                         .get("rowPrefixes")
                         .and_then(serde_json::Value::as_bool);
-                    let encoded = encode_indented_read_brackets(&raw_text, row_prefixes);
+                    let encoded = encode_indented_read_brackets(&extracted.text, row_prefixes);
                     // Mandatory redaction on lifted read header/note before emitting as text (`CS-55`).
                     let redacted_note = self.redactor.redact_text(&encoded.note)?.redacted_text;
                     let note_overhead = estimate_text_tokens(&redacted_note)
@@ -513,10 +513,14 @@ impl InlineImageTransform {
                     (
                         encoded.body,
                         redacted_note,
-                        text_tokens.saturating_sub(note_overhead),
+                        compactable_tokens.saturating_sub(note_overhead),
                     )
                 } else {
-                    (raw_text, TOOL_RESULT_FRAME_NOTE.to_owned(), text_tokens)
+                    (
+                        extracted.text,
+                        TOOL_RESULT_FRAME_NOTE.to_owned(),
+                        compactable_tokens,
+                    )
                 };
 
                 let frame_cap = self.config.raster.max_frames.min(self.config.image_limit);
@@ -819,22 +823,48 @@ fn count_message_images(msg: &CanonicalMessage) -> usize {
     count
 }
 
-fn extract_tool_output_text(output: &ToolOutput) -> String {
+struct ExtractedToolOutput {
+    text: String,
+    compactable_chars: usize,
+}
+
+fn extract_tool_output_text(output: &ToolOutput) -> ExtractedToolOutput {
     let mut parts = Vec::new();
     let mut img_idx: usize = 0;
+    let mut compactable_chars: usize = 0;
     for block in &output.content_blocks {
         match block {
-            ContentBlock::Text { text } => parts.push(text.clone()),
+            ContentBlock::Text { text } => {
+                compactable_chars = compactable_chars.saturating_add(text.chars().count());
+                parts.push(text.clone());
+            }
             ContentBlock::ImageRef { .. } => {
                 img_idx = img_idx.saturating_add(1);
                 parts.push(format!(
                     "[Source image {img_idx} was attached here in the original tool result.]"
                 ));
             }
-            _ => {}
+            ContentBlock::ArtifactRef {
+                label, media_type, ..
+            } => {
+                if let Some(name) = label {
+                    parts.push(format!("[artifact: {name} ({media_type})]"));
+                } else {
+                    parts.push(format!("[artifact: {media_type}]"));
+                }
+            }
+            ContentBlock::Redacted { reason, .. } => {
+                parts.push(format!("[redacted: {reason}]"));
+            }
+            ContentBlock::Reasoning { .. }
+            | ContentBlock::ToolCall(_)
+            | ContentBlock::ToolResult(_) => {}
         }
     }
-    parts.join("\n")
+    ExtractedToolOutput {
+        text: parts.join("\n"),
+        compactable_chars,
+    }
 }
 
 fn frames_to_content_blocks(frames: &[RenderedSnapFrame]) -> Vec<ContentBlock> {
@@ -885,7 +915,12 @@ fn replace_tool_result_block_at(
     let ToolOutcome::Completed { output } = &mut result_block.outcome else {
         return;
     };
-    let mut new_blocks = Vec::with_capacity(frame_blocks.len().saturating_add(4));
+    let mut new_blocks = Vec::with_capacity(
+        frame_blocks
+            .len()
+            .saturating_add(output.content_blocks.len())
+            .saturating_add(2),
+    );
     new_blocks.push(ContentBlock::Text {
         text: note.to_owned(),
     });
@@ -893,22 +928,35 @@ fn replace_tool_result_block_at(
 
     let mut source_idx: usize = 0;
     for existing in &output.content_blocks {
-        if matches!(existing, ContentBlock::ImageRef { .. }) {
-            source_idx = source_idx.saturating_add(1);
-            new_blocks.push(ContentBlock::Text {
-                text: format!(
-                    "[Original source image {source_idx}; corresponds to its marker in the compacted text.]"
-                ),
-            });
-            new_blocks.push(existing.clone());
+        match existing {
+            ContentBlock::Text { .. } => {}
+            ContentBlock::ImageRef { .. } => {
+                source_idx = source_idx.saturating_add(1);
+                new_blocks.push(ContentBlock::Text {
+                    text: format!(
+                        "[Original source image {source_idx}; corresponds to its marker in the compacted text.]"
+                    ),
+                });
+                new_blocks.push(existing.clone());
+            }
+            ContentBlock::ArtifactRef { .. }
+            | ContentBlock::Redacted { .. }
+            | ContentBlock::Reasoning { .. }
+            | ContentBlock::ToolCall(_)
+            | ContentBlock::ToolResult(_) => {
+                new_blocks.push(existing.clone());
+            }
         }
     }
     output.content_blocks = new_blocks;
 }
 
-/// Deterministic conservative token estimate (`ceil(chars / 4)`) with zero floats.
-pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
-    let char_count = text.chars().count();
+fn estimate_chars_tokens(char_count: usize) -> u64 {
     let count_u64 = u64::try_from(char_count).unwrap_or(u64::MAX);
     count_u64.div_ceil(4)
+}
+
+/// Deterministic conservative token estimate (`ceil(chars / 4)`) with zero floats.
+pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
+    estimate_chars_tokens(text.chars().count())
 }

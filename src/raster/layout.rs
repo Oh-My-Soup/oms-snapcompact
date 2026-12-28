@@ -347,6 +347,9 @@ impl Iterator for Layout<'_> {
         let grid_capacity = grid.cols.saturating_mul(grid.rows);
 
         loop {
+            if grid.doc_columns && self.line >= max_doc_lines {
+                return None;
+            }
             if !grid.doc_columns && self.cursor >= grid_capacity {
                 return None;
             }
@@ -396,13 +399,17 @@ impl Iterator for Layout<'_> {
 
             let mut cell = self.cursor;
             if grid.doc_columns {
-                if units == 2 && grid.doc_col_w >= 2 && cell == grid.doc_col_w.saturating_sub(1) {
-                    cell = cell.saturating_add(1);
-                }
-                self.cursor = cell.saturating_add(units);
-                if self.cursor > grid.doc_col_w {
+                if units > grid.doc_col_w {
                     continue;
                 }
+                if cell.saturating_add(units) > grid.doc_col_w {
+                    self.line = self.line.saturating_add(1);
+                    if self.line >= max_doc_lines {
+                        return None;
+                    }
+                    cell = 0;
+                }
+                self.cursor = cell.saturating_add(units);
                 let column_band = self.line.checked_div(grid.rows).unwrap_or(0);
                 let row = self
                     .line

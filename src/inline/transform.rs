@@ -506,6 +506,12 @@ impl InlineImageTransform {
                         .get("rowPrefixes")
                         .and_then(serde_json::Value::as_bool);
                     let encoded = encode_indented_read_brackets(&extracted.text, row_prefixes);
+                    if encoded.indentation_budget_exceeded {
+                        // The symmetric codec budget was exceeded before encoding. Keep the
+                        // original read result as crisp text instead of rasterizing literal
+                        // indentation that normalization would collapse.
+                        continue;
+                    }
                     // Mandatory redaction on lifted read header/note before emitting as text (`CS-55`).
                     let redacted_note = self.redactor.redact_text(&encoded.note)?.redacted_text;
                     let note_overhead = estimate_text_tokens(&redacted_note)

@@ -17,23 +17,19 @@ const INDENT_BRACKET_LEGEND: &str = "[Indentation: frames do not print whitespac
 /// Elision marker emitted between non-contiguous line blocks in `read` output.
 const BRACKET_CONTEXT_ELLIPSIS: &str = "...";
 
-/// Symmetric ceiling on total leading whitespace characters encoded into or decoded from a single
-/// indentation count bracket (`CS-37`).
+/// Maximum leading indentation characters represented by one count bracket (`CS-37`).
 ///
-/// Leading whitespace runs exceeding this ceiling are encoded end to end as consecutive bounded
-/// bracket chunks of at most `MAX_INDENT_BRACKET_CHARS` characters each, so every emitted bracket
-/// stays strictly bounded while preserving arbitrary indentation through raster normalization and
-/// lossless round-trip decoding.
+/// Longer runs are split into consecutive brackets of at most this size.
 pub const MAX_INDENT_BRACKET_CHARS: usize = 4_096;
 
-/// Hard cumulative ceiling on total indentation whitespace characters decoded across a single
-/// [`decode_indented_read_brackets`] call (`CS-37`).
+/// Hard cumulative ceiling on indentation characters encoded or decoded by one call (`CS-37`).
 ///
-/// Prevents single-line consecutive-chunk and multi-line count-bracket amplification bombs from
-/// allocating unbounded memory. If decoding a line's leading bracket chain would exceed the
-/// remaining budget, that line fails closed atomically and remains completely literal (including
-/// any trailing `[0]` marker) without allocating expanded whitespace.
-pub const MAX_TOTAL_DECODED_INDENT_CHARS: usize = 1_048_576;
+/// The encoder pre-scans every row before allocating bracket output. If the cumulative indentation
+/// exceeds this ceiling, it refuses the entire bracket encoding atomically and marks
+/// [`EncodedReadBrackets::indentation_budget_exceeded`] so inline imaging keeps the original text.
+/// The decoder enforces the same ceiling and leaves an over-budget encoded line completely literal,
+/// including any trailing `[0]` terminator.
+pub const MAX_TOTAL_INDENT_CHARS: usize = 1_048_576;
 
 /// Output of [`encode_indented_read_brackets`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +42,11 @@ pub struct EncodedReadBrackets {
     pub note: String,
     /// `true` when at least one row received an indentation or `[0]` escape bracket.
     pub indented: bool,
+    /// `true` when cumulative indentation exceeded [`MAX_TOTAL_INDENT_CHARS`].
+    ///
+    /// In this case `body` contains the unencoded read body and must remain crisp text rather than
+    /// being sent through whitespace-collapsing raster normalization.
+    pub indentation_budget_exceeded: bool,
     /// `true` when lines carried numbered row prefixes (`N:`, `N|`, `N-M:`, `N-M|`).
     pub numbered_rows: bool,
 }
@@ -53,11 +54,11 @@ pub struct EncodedReadBrackets {
 /// Encode leading indentation in a `read` tool result as bounded count brackets (`[»T·S]` / `[0]`)
 /// and lift any canonical `[path#TAG]` snapshot header out to text.
 ///
-/// Leading whitespace runs of any length are split end to end into consecutive count-bracket
-/// chunks of at most [`MAX_INDENT_BRACKET_CHARS`] characters each (`CS-37`), terminating with `[0]`
-/// whenever the remaining line content itself opens with a count bracket or `[0]`, so downstream
-/// raster normalization never trims deep indentation and [`decode_indented_read_brackets`]
-/// round-trips losslessly.
+/// Leading whitespace is pre-scanned against [`MAX_TOTAL_INDENT_CHARS`] before encoding begins. An
+/// in-budget input is split end to end into consecutive brackets of at most
+/// [`MAX_INDENT_BRACKET_CHARS`] characters each, terminating with `[0]` whenever the remaining line
+/// content itself opens with a count bracket. Over-budget input is returned unencoded with
+/// [`EncodedReadBrackets::indentation_budget_exceeded`] set so callers can keep it as crisp text.
 ///
 /// Pass `row_prefixes = Some(false)` for raw/unnumbered reads so leading `[path#TAG]` or `200:`
 /// lines are treated strictly as file content rather than read metadata.
@@ -75,6 +76,16 @@ pub fn encode_indented_read_brackets(
         Some(flag) => flag,
         None => lifted_header.is_some() || detect_numbered_rows(rest),
     };
+    if !indentation_within_budget(rest, numbered_rows) {
+        return EncodedReadBrackets {
+            note: format_bracket_note(false, lifted_header.as_deref()),
+            lifted_header,
+            body: rest.to_owned(),
+            indented: false,
+            indentation_budget_exceeded: true,
+            numbered_rows,
+        };
+    }
 
     let mut body = String::with_capacity(rest.len());
     let mut indented = false;
@@ -111,32 +122,38 @@ pub fn encode_indented_read_brackets(
         }
     }
 
-    let mut note = String::from(TOOL_RESULT_FRAME_NOTE);
-    if indented {
-        note.push('\n');
-        note.push_str(INDENT_BRACKET_LEGEND);
-    }
-    if let Some(header) = &lifted_header {
-        note.push('\n');
-        note.push_str(header);
-    }
+    let note = format_bracket_note(indented, lifted_header.as_deref());
 
     EncodedReadBrackets {
         lifted_header,
         body,
         note,
         indented,
+        indentation_budget_exceeded: false,
         numbered_rows,
     }
 }
 
+fn format_bracket_note(indented: bool, lifted_header: Option<&str>) -> String {
+    let mut note = String::from(TOOL_RESULT_FRAME_NOTE);
+    if indented {
+        note.push('\n');
+        note.push_str(INDENT_BRACKET_LEGEND);
+    }
+    if let Some(header) = lifted_header {
+        note.push('\n');
+        note.push_str(header);
+    }
+    note
+}
+
 /// Decode a count-bracket-encoded `read` body back into exact leading tabs and spaces while
-/// enforcing the cumulative [`MAX_TOTAL_DECODED_INDENT_CHARS`] anti-amplification ceiling
+/// enforcing the symmetric cumulative [`MAX_TOTAL_INDENT_CHARS`] anti-amplification ceiling
 /// (`CS-37`).
 ///
-/// Each line's leading bracket chain is pre-scanned without allocation before reserving output
-/// capacity; if expanding a line's chain would exceed the remaining ceiling, that line fails
-/// closed atomically by leaving its content after the row prefix completely literal.
+/// Each line's leading bracket chain is pre-scanned without allocation before reserving output.
+/// If expanding that chain would exceed the remaining cumulative budget, the complete line remains
+/// literal after its row prefix.
 pub fn decode_indented_read_brackets(body: &str, numbered_rows: bool) -> String {
     let mut out = String::with_capacity(body.len());
     let mut total_decoded: usize = 0;
@@ -152,7 +169,7 @@ pub fn decode_indented_read_brackets(body: &str, numbered_rows: bool) -> String 
         };
         out.push_str(prefix);
 
-        let remaining_budget = MAX_TOTAL_DECODED_INDENT_CHARS.saturating_sub(total_decoded);
+        let remaining_budget = MAX_TOTAL_INDENT_CHARS.saturating_sub(total_decoded);
         let mut scan_rest = after_prefix;
         let mut line_decoded: usize = 0;
         let mut budget_exceeded = false;
@@ -316,6 +333,26 @@ fn leading_indent_bytes(text: &str) -> usize {
         }
     }
     len
+}
+
+fn indentation_within_budget(text: &str, numbered_rows: bool) -> bool {
+    let mut total_indent: usize = 0;
+    for line in text.split('\n') {
+        let after_prefix = if numbered_rows {
+            split_row_prefix(line).map_or(line, |(_, rest)| rest)
+        } else {
+            line
+        };
+        let indent_chars = leading_indent_bytes(after_prefix);
+        let Some(next_total) = total_indent.checked_add(indent_chars) else {
+            return false;
+        };
+        if next_total > MAX_TOTAL_INDENT_CHARS {
+            return false;
+        }
+        total_indent = next_total;
+    }
+    true
 }
 
 fn append_chunked_indent_brackets(out: &mut String, indent: &str) {

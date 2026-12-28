@@ -23,8 +23,9 @@ Standalone opt-in contextual and bitmap compaction crate for
 2. **`inline`** (`feature = "snapcompact"`) — Non-mutating per-request inline imaging and token
    savings journaling:
    - `encode_indented_read_brackets` preserves leading tabs and spaces in read tool outputs as
-     unambiguous count brackets (`[»2·4]`, `[0]`) while lifting canonical `[path#TAG]` snapshot
-     headers back out to crisp text.
+     unambiguous bounded count brackets (`[»2·4]`, `[0]`) while lifting canonical `[path#TAG]`
+     snapshot headers back out to crisp text. Encoding and decoding share a 1 MiB cumulative
+     indentation ceiling; over-budget read output remains unencoded crisp text.
    - `InlineImagingConfig` and `InlineImageTransform` swap eligible large tool results and
      configured system-prompt sections for pre-redacted PNG frame references without mutating the
      persisted `CanonicalMessage` history, honoring vision gating, error exclusion, exact integer

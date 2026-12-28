@@ -11,7 +11,7 @@ use oms_snapcompact::{
     SnapRedactor, SnapRedactorConfig, SnapcompactError,
     inline::{
         InlineImageTransform, InlineImagingConfig, MAX_INDENT_BRACKET_CHARS,
-        MAX_TOTAL_DECODED_INDENT_CHARS, SavingsEntry, SavingsJournal, SavingsJournalConfig,
+        MAX_TOTAL_INDENT_CHARS, SavingsEntry, SavingsJournal, SavingsJournalConfig,
         SavingsRecordContext, SystemPromptImagingMode, decode_indented_read_brackets,
         encode_indented_read_brackets,
     },
@@ -1218,10 +1218,12 @@ fn inline_read_imaging_renders_deep_indentation_as_bounded_bracket_chunks_withou
     let redactor = SnapRedactor::default_strict().unwrap();
 
     let deep_spaces = " ".repeat(MAX_INDENT_BRACKET_CHARS + 4);
+    let deep_tabs = "\t".repeat(MAX_INDENT_BRACKET_CHARS + 5);
     let mut read_lines = Vec::with_capacity(62);
     read_lines.push("[src/deep.rs#BEEF]".to_owned());
     read_lines.push(format!("1:{deep_spaces}let deep_marker = 42;"));
-    for line_no in 2..=60 {
+    read_lines.push(format!("2:{deep_tabs}let tab_marker = 43;"));
+    for line_no in 3..=60 {
         read_lines.push(format!(
             "{line_no}:let stable_padding_row_{line_no} = \"deterministic_payload_text\";"
         ));
@@ -1276,15 +1278,15 @@ fn inline_read_imaging_renders_deep_indentation_as_bounded_bracket_chunks_withou
     assert!(note_text.contains("[src/deep.rs#BEEF]"));
     assert!(note_text.contains("[Indentation:"));
 
-    // Rendered frame pixels must match the exact bounded-chunk bracket body and differ from a
-    // literal-whitespace body whose >4,096 spaces would be collapsed by raster normalization.
+    // Rendered frame pixels must match exact bounded chunks for both >4,096 spaces and tabs, and
+    // differ from literal whitespace that raster normalization would collapse.
     let expected_chunked_body = format!(
-        "1:[\u{00B7}{MAX_INDENT_BRACKET_CHARS}][\u{00B7}4]let deep_marker = 42;\n{}",
-        read_lines[2..].join("\n")
+        "1:[\u{00B7}{MAX_INDENT_BRACKET_CHARS}][\u{00B7}4]let deep_marker = 42;\n2:[\u{00BB}{MAX_INDENT_BRACKET_CHARS}][\u{00BB}5]let tab_marker = 43;\n{}",
+        read_lines[3..].join("\n")
     );
     let collapsed_literal_body = format!(
-        "1:{deep_spaces}let deep_marker = 42;\n{}",
-        read_lines[2..].join("\n")
+        "1:{deep_spaces}let deep_marker = 42;\n2:{deep_tabs}let tab_marker = 43;\n{}",
+        read_lines[3..].join("\n")
     );
     let expected_frames =
         render_text_frames(&expected_chunked_body, &cfg.raster, &font, &redactor).unwrap();
@@ -1304,12 +1306,12 @@ fn inline_read_imaging_renders_deep_indentation_as_bounded_bracket_chunks_withou
 
 #[test]
 fn decode_indented_read_brackets_enforces_cumulative_anti_amplification_ceiling_atomically() {
-    assert_eq!(MAX_TOTAL_DECODED_INDENT_CHARS, 1_048_576);
-    let max_full_chunks = MAX_TOTAL_DECODED_INDENT_CHARS / MAX_INDENT_BRACKET_CHARS;
+    assert_eq!(MAX_TOTAL_INDENT_CHARS, 1_048_576);
+    let max_full_chunks = MAX_TOTAL_INDENT_CHARS / MAX_INDENT_BRACKET_CHARS;
     assert_eq!(max_full_chunks, 256);
 
     // Exact cumulative ceiling (256 * 4,096 = 1,048,576 spaces) encodes and decodes losslessly.
-    let exact_cap_input = format!("{}exact_cap", " ".repeat(MAX_TOTAL_DECODED_INDENT_CHARS));
+    let exact_cap_input = format!("{}exact_cap", " ".repeat(MAX_TOTAL_INDENT_CHARS));
     let exact_cap_encoded = encode_indented_read_brackets(&exact_cap_input, Some(false));
     assert_eq!(
         exact_cap_encoded.body,
@@ -1322,6 +1324,23 @@ fn decode_indented_read_brackets_enforces_cumulative_anti_amplification_ceiling_
         decode_indented_read_brackets(&exact_cap_encoded.body, false),
         exact_cap_input
     );
+
+    // The encoder applies the same cumulative ceiling before emitting any brackets. A single-line
+    // or multi-line overage is returned wholly unencoded for callers to retain as crisp text.
+    let over_cap_input = format!("{}over_cap", " ".repeat(MAX_TOTAL_INDENT_CHARS + 1));
+    let over_cap_encoded = encode_indented_read_brackets(&over_cap_input, Some(false));
+    assert!(over_cap_encoded.indentation_budget_exceeded);
+    assert!(!over_cap_encoded.indented);
+    assert_eq!(over_cap_encoded.body, over_cap_input);
+    assert_eq!(
+        decode_indented_read_brackets(&over_cap_encoded.body, false),
+        over_cap_input
+    );
+
+    let cumulative_over_input = format!("1:{}first\n2: second", " ".repeat(MAX_TOTAL_INDENT_CHARS));
+    let cumulative_over_encoded = encode_indented_read_brackets(&cumulative_over_input, Some(true));
+    assert!(cumulative_over_encoded.indentation_budget_exceeded);
+    assert_eq!(cumulative_over_encoded.body, cumulative_over_input);
 
     // Single-line consecutive-chunk amplification bomb (100,000 * 4,096 = ~410 MB potential
     // expansion from ~800 KB input) fails closed atomically with zero expanded whitespace.
@@ -1385,7 +1404,7 @@ fn decode_indented_read_brackets_enforces_cumulative_anti_amplification_ceiling_
     let chunk_row = format!("[\u{00B7}{MAX_INDENT_BRACKET_CHARS}]row");
     let multi_line_bomb = vec![chunk_row.as_str(); total_bomb_lines].join("\n");
     let decoded_multi = decode_indented_read_brackets(&multi_line_bomb, false);
-    assert!(decoded_multi.len() <= multi_line_bomb.len() + MAX_TOTAL_DECODED_INDENT_CHARS);
+    assert!(decoded_multi.len() <= multi_line_bomb.len() + MAX_TOTAL_INDENT_CHARS);
 
     let decoded_rows: Vec<&str> = decoded_multi.split('\n').collect();
     assert_eq!(decoded_rows.len(), total_bomb_lines);
@@ -1397,4 +1416,46 @@ fn decode_indented_read_brackets_enforces_cumulative_anti_amplification_ceiling_
             assert_eq!(*row, chunk_row);
         }
     }
+}
+
+#[test]
+fn inline_read_imaging_keeps_over_budget_indentation_as_crisp_text() {
+    let read_body = format!(
+        "[src/oversized.rs#BEEF]\n1:{}let value = 1;",
+        " ".repeat(MAX_TOTAL_INDENT_CHARS + 1)
+    );
+    let messages = vec![
+        make_user_message(1, "inspect oversized indentation"),
+        make_tool_result_message(
+            2,
+            702,
+            "read",
+            ToolOutput {
+                content_blocks: vec![ContentBlock::Text {
+                    text: read_body.clone(),
+                }],
+                details_json: json!({ "rowPrefixes": true }),
+                is_error: false,
+                artifacts: Vec::new(),
+            },
+        ),
+    ];
+    let cfg = InlineImagingConfig {
+        image_read_results: true,
+        min_tool_result_tokens: 1,
+        frame_token_estimate: 1,
+        ..InlineImagingConfig::default()
+    };
+    let transform = InlineImageTransform::new(
+        cfg,
+        BitmapFont::builtin(),
+        SnapRedactor::default_strict().unwrap(),
+    )
+    .unwrap();
+
+    let out = transform.transform(&[], &messages).unwrap();
+    assert!(!out.changed);
+    assert_eq!(out.messages, messages);
+    assert!(out.rendered_frames.is_empty());
+    assert!(out.swapped_tool_results.is_empty());
 }

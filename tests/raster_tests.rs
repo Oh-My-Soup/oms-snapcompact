@@ -649,6 +649,22 @@ fn two_column_raw_mode_preserves_spaces_tabs_indentation_and_blank_lines_while_w
     assert!(cell_has_color(&long_img, 0, 2, [0, 0, 0]));
     assert!(region_all_white(&long_img, 1..14, 2..3));
 
+    // Trailing spaces that cross the column boundary occupy a blank continuation row before the
+    // explicit newline, so the following glyph lands one row lower than it does without them.
+    let trailing = "ABCDEFGHIJKLMN  \nZ";
+    let trailing_frame = render_snapcompact_png(trailing, &raw_cfg, &font, &redactor).unwrap();
+    let trailing_multi = render_text_frames(trailing, &raw_cfg, &font, &redactor).unwrap();
+    assert_eq!(trailing_multi.len(), 1);
+    assert_eq!(trailing_frame.png_bytes, trailing_multi[0].png_bytes);
+    assert_eq!(trailing_frame.chars_rendered, 17);
+    let trailing_img = decode_png_rgb(&trailing_frame.png_bytes).unwrap();
+    assert!(region_all_white(&trailing_img, 0..14, 1..2));
+    assert!(cell_has_color(&trailing_img, 0, 2, [0, 0, 0]));
+
+    let without_trailing =
+        render_snapcompact_png("ABCDEFGHIJKLMN\nZ", &raw_cfg, &font, &redactor).unwrap();
+    assert_ne!(trailing_frame.png_bytes, without_trailing.png_bytes);
+
     // Spilling indented lines into column 2 keeps the gutter white and preserves column 2 indent.
     let two_col_lines = (0..20)
         .map(|idx| {

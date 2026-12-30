@@ -1,0 +1,90 @@
+[package]
+name = "oms-snapcompact"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.1"
+license = "MIT"
+repository = "https://github.com/Oh-My-Soup/oms-snapcompact"
+description = "Opt-in pure-Rust bitmap PNG glyph rasterization, inline tool-result imaging with private savings journaling, and local contextual compaction for OMS"
+
+[features]
+compaction-contextual = [
+    "dep:async-trait",
+    "dep:oms-compaction-kernel",
+    "dep:oms-contracts",
+    "dep:oms-sdk",
+    "dep:serde_json",
+]
+default = ["compaction-contextual", "snapcompact"]
+snapcompact = [
+    "dep:base64",
+    "dep:oms-contracts",
+    "dep:oms-platform-fs-safe",
+    "dep:oms-platform-user",
+    "dep:oms-sdk",
+    "dep:png",
+    "dep:serde_json",
+]
+
+[dependencies]
+async-trait = { version = "0.1", optional = true }
+base64 = { version = "0.22", optional = true }
+oms-compaction-kernel = { path = "../oms-engine/crates/oms-compaction-kernel", optional = true }
+oms-contracts = { path = "../oms-contracts/crates/oms-contracts", optional = true }
+oms-platform-fs-safe = { path = "../oms-platform/crates/oms-platform-fs-safe", optional = true }
+oms-platform-user = { path = "../oms-platform/crates/oms-platform-user", optional = true }
+oms-redaction-kernel = { path = "../oms-engine/crates/oms-redaction-kernel" }
+oms-sdk = { path = "../oms-contracts/crates/oms-sdk", optional = true }
+png = { version = "0.18", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", optional = true }
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[[test]]
+name = "raster_tests"
+required-features = ["snapcompact"]
+
+[[test]]
+name = "inline_tests"
+required-features = ["snapcompact"]
+
+[[test]]
+name = "smolscan_tests"
+required-features = ["compaction-contextual"]
+
+[lints.rust]
+unreachable_pub = "warn"
+unsafe_code = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+unused_must_use = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+allow_attributes_without_reason = "warn"
+dbg_macro = "warn"
+expect_used = "warn"
+indexing_slicing = "warn"
+let_underscore_must_use = "warn"
+min_ident_chars = "warn"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+mod_module_files = "warn"
+must_use_candidate = "allow"
+panic = "warn"
+pedantic = { level = "warn", priority = -1 }
+print_stderr = "warn"
+print_stdout = "warn"
+renamed_function_params = "warn"
+return_self_not_must_use = "allow"
+same_name_method = "warn"
+string_slice = "warn"
+todo = "warn"
+too_many_lines = "allow"
+undocumented_unsafe_blocks = "warn"
+unimplemented = "warn"
+unreachable = "warn"
+unwrap_used = "warn"
